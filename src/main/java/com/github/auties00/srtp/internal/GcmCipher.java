@@ -1,0 +1,76 @@
+package com.github.auties00.srtp.internal;
+
+import com.github.auties00.srtp.SrtpException;
+
+import javax.crypto.AEADBadTagException;
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import java.security.GeneralSecurityException;
+
+/**
+ * AES in Galois/Counter mode, the authenticated-encryption transform of RFC 7714.
+ *
+ * <p>GCM binds the ciphertext, the authentication tag and the associated data together. Because SRTP and
+ * SRTCP build their associated data from two non-adjacent regions (the header and the trailing index word),
+ * the class exposes the operation in steps: initialize, feed the associated data in one or more calls, then
+ * finish. A single instance is reused across packets and re-keyed only through its per-packet initialization
+ * vector. Instances are not thread-safe.
+ */
+public final class GcmCipher {
+    /** The number of extra bytes GCM appends to the ciphertext: the authentication tag. */
+    public static final int TAG_LENGTH = 16;
+
+    private static final int GCM_IV_LENGTH = 12;
+
+    private final Cipher cipher;
+    private final SecretKeySpec key;
+
+    public GcmCipher(byte[] keyBytes) {
+        try {
+            this.cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        } catch (GeneralSecurityException e) {
+            throw new SrtpException("AES/GCM is not available", e);
+        }
+        this.key = new SecretKeySpec(keyBytes, "AES");
+    }
+
+    /** Begins an encryption with the given initialization vector, whose first twelve bytes are used. */
+    public void initEncrypt(byte[] iv) {
+        init(Cipher.ENCRYPT_MODE, iv);
+    }
+
+    /** Begins a decryption with the given initialization vector, whose first twelve bytes are used. */
+    public void initDecrypt(byte[] iv) {
+        init(Cipher.DECRYPT_MODE, iv);
+    }
+
+    private void init(int mode, byte[] iv) {
+        try {
+            cipher.init(mode, key, new GCMParameterSpec(TAG_LENGTH * 8, iv, 0, GCM_IV_LENGTH));
+        } catch (GeneralSecurityException e) {
+            throw new SrtpException("AES/GCM initialization failed", e);
+        }
+    }
+
+    /** Feeds a region of associated (authenticated but not encrypted) data. */
+    public void updateAssociatedData(byte[] buffer, int offset, int length) {
+        cipher.updateAAD(buffer, offset, length);
+    }
+
+    /**
+     * Finishes the operation, reading {@code inputLength} bytes at {@code inputOffset} and writing the result
+     * at {@code outputOffset} in the same buffer.
+     *
+     * @return the number of bytes written, or {@code -1} if a decryption failed authentication
+     */
+    public int doFinal(byte[] buffer, int inputOffset, int inputLength, int outputOffset) {
+        try {
+            return cipher.doFinal(buffer, inputOffset, inputLength, buffer, outputOffset);
+        } catch (AEADBadTagException e) {
+            return -1;
+        } catch (GeneralSecurityException e) {
+            throw new SrtpException("AES/GCM transformation failed", e);
+        }
+    }
+}
