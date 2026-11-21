@@ -1,43 +1,63 @@
 package com.github.auties00.srtp.internal;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.function.LongFunction;
 
 /**
  * A concurrent map from a 32-bit synchronization source to a value, keyed by a primitive {@code long}.
  *
- * <p>Lookups are lock-free and allocation-free: they read one immutable open-addressing snapshot through a
- * volatile field. Insertions and removals are rare (a session adds a source when it first sees it), so they copy
- * the snapshot under a lock and publish the copy. A {@link java.util.concurrent.ConcurrentHashMap} with boxed
+ * <p>Lookups are lock-free and allocation-free: they read an open-addressing table through a volatile field and
+ * each slot's value with acquire semantics. A {@link java.util.concurrent.ConcurrentHashMap} with boxed
  * {@link Long} keys would allocate a key on every packet instead.
+ *
+ * <p>Insertions and removals take a lock and change the table in place, so each costs constant time on average
+ * however many sources the table holds: an insertion writes a key into an empty slot and then publishes its value,
+ * and a removal replaces the value with a marker that lookups probe past. A slot that once held a key keeps that key
+ * until the table is rebuilt, so a lookup that reads a published value always reads the key it was stored under.
+ * The table is rebuilt, without the markers, into a new array once live entries and markers fill half of it.
  *
  * @param <V> the value type
  */
 public final class SourceTable<V> {
     private static final int INITIAL_CAPACITY = 8;
 
+    /** The value of a slot whose entry was removed; lookups probe past it, insertions never reuse it. */
+    private static final Object REMOVED = new Object();
+
+    private static final VarHandle SLOTS = MethodHandles.arrayElementVarHandle(Object[].class);
+
     private final Object lock = new Object();
-    private volatile Snapshot snapshot = new Snapshot(new long[INITIAL_CAPACITY], new Object[INITIAL_CAPACITY], 0);
+
+    /** The current table; replaced, under {@link #lock}, only by a rebuild. */
+    private volatile Table table = new Table(new long[INITIAL_CAPACITY], new Object[INITIAL_CAPACITY]);
+
+    /** The live entries; written under {@link #lock}. */
+    private volatile int size;
+
+    /** The removal markers in the current table; guarded by {@link #lock}. */
+    private int removed;
 
     /**
-     * An immutable table: {@code values[i] == null} marks an empty slot, probing is linear, the capacity is a power
-     * of two and at least twice the size.
+     * An open-addressing table: a {@code null} value marks a slot never used, {@link #REMOVED} a removed entry;
+     * probing is linear and the capacity is a power of two.
      */
-    private record Snapshot(long[] keys, Object[] values, int size) {
+    private record Table(long[] keys, Object[] values) {
     }
 
     /** {@return the value of {@code key}, or {@code null} if there is none} */
     @SuppressWarnings("unchecked")
     public V get(long key) {
-        var current = snapshot;
+        var current = table;
         var keys = current.keys;
         var values = current.values;
         var mask = keys.length - 1;
         for (var index = slot(key, mask); ; index = (index + 1) & mask) {
-            var value = values[index];
+            var value = SLOTS.getAcquire(values, index);
             if (value == null) {
                 return null;
             }
-            if (keys[index] == key) {
+            if (value != REMOVED && keys[index] == key) {
                 return (V) value;
             }
         }
@@ -77,68 +97,88 @@ public final class SourceTable<V> {
     }
 
     /** {@return the value that was mapped to {@code key}, now removed, or {@code null} if there was none} */
+    @SuppressWarnings("unchecked")
     public V remove(long key) {
         synchronized (lock) {
-            var removed = get(key);
-            if (removed == null) {
-                return null;
-            }
-            var current = snapshot;
-            var keys = new long[current.keys.length];
-            var values = new Object[current.values.length];
+            var current = table;
+            var keys = current.keys;
+            var values = current.values;
             var mask = keys.length - 1;
-            for (var index = 0; index < current.values.length; index++) {
-                var value = current.values[index];
-                if (value != null && current.keys[index] != key) {
-                    place(keys, values, mask, current.keys[index], value);
+            for (var index = slot(key, mask); ; index = (index + 1) & mask) {
+                var value = values[index];
+                if (value == null) {
+                    return null;
+                }
+                if (value != REMOVED && keys[index] == key) {
+                    SLOTS.setRelease(values, index, REMOVED);
+                    removed++;
+                    size = size - 1;
+                    return (V) value;
                 }
             }
-            snapshot = new Snapshot(keys, values, current.size - 1);
-            return removed;
         }
     }
 
     /** {@return the number of mapped sources} */
     public int size() {
-        return snapshot.size;
+        return size;
     }
 
     /** Calls {@code action} on every value. */
     @SuppressWarnings("unchecked")
     public void forEach(java.util.function.Consumer<? super V> action) {
-        for (var value : snapshot.values) {
-            if (value != null) {
+        var values = table.values;
+        for (var index = 0; index < values.length; index++) {
+            var value = SLOTS.getAcquire(values, index);
+            if (value != null && value != REMOVED) {
                 action.accept((V) value);
             }
         }
     }
 
     private void insertLocked(long key, V value) {
-        var current = snapshot;
-        var capacity = current.keys.length;
-        if ((current.size + 1) * 2 > capacity) {
+        var current = table;
+        if ((size + removed + 1) * 2 > current.keys.length) {
+            current = rebuildLocked(size + 1);
+        }
+        var keys = current.keys;
+        var values = current.values;
+        var mask = keys.length - 1;
+        var index = slot(key, mask);
+        while (values[index] != null) {
+            index = (index + 1) & mask;
+        }
+        // the key first: a lookup that acquires the value then reads the key it was stored under
+        keys[index] = key;
+        SLOTS.setRelease(values, index, value);
+        size = size + 1;
+    }
+
+    /** Copies the live entries into a new table with room for {@code entries} at half occupancy and publishes it. */
+    private Table rebuildLocked(int entries) {
+        var capacity = INITIAL_CAPACITY;
+        while (entries * 2 > capacity) {
             capacity *= 2;
         }
+        var current = table;
         var keys = new long[capacity];
         var values = new Object[capacity];
         var mask = capacity - 1;
         for (var index = 0; index < current.values.length; index++) {
             var existing = current.values[index];
-            if (existing != null) {
-                place(keys, values, mask, current.keys[index], existing);
+            if (existing != null && existing != REMOVED) {
+                var target = slot(current.keys[index], mask);
+                while (values[target] != null) {
+                    target = (target + 1) & mask;
+                }
+                keys[target] = current.keys[index];
+                values[target] = existing;
             }
         }
-        place(keys, values, mask, key, value);
-        snapshot = new Snapshot(keys, values, current.size + 1);
-    }
-
-    private static void place(long[] keys, Object[] values, int mask, long key, Object value) {
-        var index = slot(key, mask);
-        while (values[index] != null) {
-            index = (index + 1) & mask;
-        }
-        keys[index] = key;
-        values[index] = value;
+        var rebuilt = new Table(keys, values);
+        table = rebuilt;
+        removed = 0;
+        return rebuilt;
     }
 
     private static int slot(long key, int mask) {

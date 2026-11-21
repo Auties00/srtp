@@ -25,7 +25,8 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
 
     private static final int MIN_STAGING = 2048;
 
-    final long ssrc;
+    /** The source; changed only by {@link #rebind(long)}, before the context is shared. */
+    long ssrc;
     final SrtpPolicy policy;
     final int tagLength;
     final long keyDerivationRate;
@@ -45,6 +46,15 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
     final byte[] iv = new byte[16];
     /** Reusable scratch for the locally computed authentication tag during verification. */
     final byte[] computedTag = new byte[20];
+
+    /**
+     * The eviction epoch of the {@link SrtpTransformer} that holds the context, at the last packet it transformed;
+     * written by the thread driving the source, read when the transformer evicts.
+     */
+    long lastUse;
+
+    /** Whether a {@link SrtpTransformer} created the context to protect, which makes it exempt from eviction. */
+    boolean protecting;
 
     /** The array a packet held in a direct buffer is transformed in, grown on demand. */
     private byte[] staging = new byte[0];
@@ -95,6 +105,19 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
         currentInterval = interval;
         buildEngines(deriveSessionKeys(masterKey, masterSalt, policy, interval));
     }
+
+    /**
+     * Binds the context to another source, with the per-source state of a new context: no packet seen, an empty
+     * replay window, rollover counter or index zero. The keys and engines are kept, which is only valid when the
+     * key-derivation rate is zero, so that they do not depend on the packet index.
+     */
+    final void rebind(long ssrc) {
+        this.ssrc = ssrc;
+        resetStream();
+    }
+
+    /** Forgets the per-source state, as if no packet had been transformed. */
+    abstract void resetStream();
 
     /** Derives the session keys for the given interval, using the RTP or RTCP labels as appropriate. */
     abstract SessionKeys deriveSessionKeys(byte[] masterKey, byte[] masterSalt, SrtpPolicy policy,

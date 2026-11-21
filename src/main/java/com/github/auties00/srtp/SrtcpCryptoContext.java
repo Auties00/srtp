@@ -35,6 +35,14 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
     }
 
     @Override
+    void resetStream() {
+        sentIndex = 0;
+        indexInitialized = false;
+        highestIndex = 0;
+        replayWindow = 0;
+    }
+
+    @Override
     public int protectionOverhead() {
         return tagLength + SrtcpUtils.INDEX_LENGTH;
     }
