@@ -150,6 +150,24 @@ class SrtpIndexTest {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(SrtpCryptoSuite.class)
+    @DisplayName("without send replay protection, protecting the same packet twice in a row yields the same bytes")
+    void repeatedProtection(SrtpCryptoSuite suite) {
+        var policy = suite.policy().withReplayProtection(false, true);
+        try (var factory = new SrtpContextFactory(Packets.filled(suite.masterKeyLength(), 1),
+                Packets.filled(suite.masterSaltLength(), 2), policy, policy)) {
+            var tx = factory.newRtpContext(SSRC);
+            var rtcp = factory.newRtcpContext(SSRC);
+            var first = protect(tx, 500);
+            assertArrayEquals(first, protect(tx, 500));
+            assertArrayEquals(first, protect(tx, 500));
+            var report = Packets.rtcp(SSRC, Packets.filled(8, 1));
+            var packet = new SrtpPacket(Arrays.copyOf(report, report.length + 20), 0, report.length);
+            assertEquals(SrtpErrorStatus.OK, rtcp.protect(packet));
+        }
+    }
+
     @Test
     @DisplayName("a receiver without replay protection accepts old and repeated packets without corrupting its state")
     void receiveWithoutReplayProtection() {

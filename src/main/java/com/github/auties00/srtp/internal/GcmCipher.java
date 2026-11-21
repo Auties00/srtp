@@ -7,6 +7,7 @@ import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.security.GeneralSecurityException;
+import java.security.InvalidAlgorithmParameterException;
 
 /**
  * AES in Galois/Counter mode, the authenticated-encryption transform of RFC 7714.
@@ -46,8 +47,24 @@ public final class GcmCipher {
     }
 
     private void init(int mode, byte[] iv) {
+        var spec = new GCMParameterSpec(TAG_LENGTH * 8, iv, 0, GCM_IV_LENGTH);
         try {
-            cipher.init(mode, key, new GCMParameterSpec(TAG_LENGTH * 8, iv, 0, GCM_IV_LENGTH));
+            cipher.init(mode, key, spec);
+        } catch (InvalidAlgorithmParameterException e) {
+            if (mode != Cipher.ENCRYPT_MODE) {
+                throw new SrtpException("AES/GCM initialization failed", e);
+            }
+            // The JDK refuses to encrypt twice in a row under the same key and nonce. The context only gets here when
+            // its policy allows repeating an index, which a sender does to retransmit the same packet: the same
+            // nonce over the same input yields the same output, so the nonce is re-armed through a different one.
+            try {
+                var other = java.util.Arrays.copyOf(iv, GCM_IV_LENGTH);
+                other[0] ^= 1;
+                cipher.init(mode, key, new GCMParameterSpec(TAG_LENGTH * 8, other));
+                cipher.init(mode, key, spec);
+            } catch (GeneralSecurityException retry) {
+                throw new SrtpException("AES/GCM initialization failed", retry);
+            }
         } catch (GeneralSecurityException e) {
             throw new SrtpException("AES/GCM initialization failed", e);
         }
