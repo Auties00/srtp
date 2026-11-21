@@ -17,6 +17,15 @@ import java.security.InvalidAlgorithmParameterException;
  * the class exposes the operation in steps: initialize, feed the associated data in one or more calls, then
  * finish. A single instance is reused across packets and re-keyed only through its per-packet initialization
  * vector. Instances are not thread-safe.
+ *
+ * <p>The JDK rebuilds its GCM engine (the counter, the GHASH state and its subkey table) on every
+ * {@code init}, so each packet leaves about 1 KB of short-lived garbage in each direction; neither the
+ * {@code ByteBuffer} overloads nor an out-of-place call avoid it. The class keeps the JDK engine anyway: its
+ * GHASH runs on the carry-less multiply intrinsic, which plain Java cannot reach. An allocation-free
+ * replacement (the JDK's AES block cipher for the keystream plus a table-driven or constant-time GHASH in
+ * Java) costs two to seven times the CPU of the whole JDK operation for a 1,200-byte packet, while the young
+ * collections that reclaim the garbage cost under one percent of it. Revisit this only if the JDK gains a
+ * reusable GCM engine or a carry-less multiply the JIT intrinsifies.
  */
 public final class GcmCipher {
     /** The number of extra bytes GCM appends to the ciphertext: the authentication tag. */
