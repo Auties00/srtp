@@ -126,6 +126,11 @@ public final class SrtpContextFactory implements AutoCloseable {
                 keyDerivationRate);
     }
 
+    /** {@return the key-derivation rate, {@code 0} when the session keys are derived once} */
+    long keyDerivationRate() {
+        return keyDerivationRate;
+    }
+
     /** {@return the policy enforced for RTP} */
     public SrtpPolicy srtpPolicy() {
         return srtpPolicy;
