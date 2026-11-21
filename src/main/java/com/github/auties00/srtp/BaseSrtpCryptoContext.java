@@ -9,7 +9,8 @@ import com.github.auties00.srtp.internal.SessionKeys;
 /**
  * The state shared by the RTP and RTCP crypto contexts: the synchronization source, the policy, the current
  * session keys, and the cipher and authenticator instances built from them. It also holds the reusable
- * initialization-vector and tag scratch buffers, so that the transforms allocate nothing on the hot path.
+ * initialization-vector, tag and staging buffers, so that the transforms allocate nothing on the hot path
+ * beyond what the JDK's AES-GCM and AES-CTR initialization allocates internally.
  *
  * <p>When the key-derivation rate is zero, the case for every standard SDES and DTLS-SRTP session, the keys
  * are derived once and the engines are built once. A non-zero rate makes the keys change over time: as the
@@ -22,6 +23,8 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
     /** The number of packets tracked by the replay window. */
     static final int REPLAY_WINDOW_SIZE = 64;
 
+    private static final int MIN_STAGING = 2048;
+
     final long ssrc;
     final SrtpPolicy policy;
     final int tagLength;
@@ -31,7 +34,8 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
     private final byte[] masterSalt;
     private long currentInterval;
 
-    SessionKeys keys;
+    /** The session salt, copied so that closing the factory that derived it cannot change it under the context. */
+    byte[] salt;
     CtrCipher ctrCipher;
     GcmCipher gcmCipher;
     F8Cipher f8Cipher;
@@ -41,6 +45,11 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
     final byte[] iv = new byte[16];
     /** Reusable scratch for the locally computed authentication tag during verification. */
     final byte[] computedTag = new byte[20];
+
+    /** The array a packet held in a direct buffer is transformed in, grown on demand. */
+    private byte[] staging = new byte[0];
+    /** The packet over {@link #staging}, recreated when the array grows. */
+    private SrtpPacket stagingPacket;
 
     BaseSrtpCryptoContext(long ssrc, SrtpPolicy policy, SessionKeys initialKeys,
                           byte[] masterKey, byte[] masterSalt, long keyDerivationRate) {
@@ -56,7 +65,10 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
     }
 
     private void buildEngines(SessionKeys sessionKeys) {
-        this.keys = sessionKeys;
+        if (hmac != null) {
+            hmac.destroy();
+        }
+        this.salt = sessionKeys.salt().clone();
         this.ctrCipher = policy.encryption() == SrtpPolicy.Encryption.AES_CTR
                 ? new CtrCipher(sessionKeys.encryptionKey()) : null;
         this.gcmCipher = policy.encryption() == SrtpPolicy.Encryption.AES_GCM
@@ -88,6 +100,30 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
     abstract SessionKeys deriveSessionKeys(byte[] masterKey, byte[] masterSalt, SrtpPolicy policy,
                                            long interval);
 
+    /**
+     * Copies a packet held in a direct buffer into the staging array, with room for {@code extra} more bytes or
+     * the packet's own spare room if that is smaller, and returns the array-backed packet to transform.
+     */
+    final SrtpPacket stageIn(SrtpPacket direct, int extra) {
+        var length = direct.length();
+        var room = Math.min(extra, direct.tailroom());
+        var needed = length + room;
+        if (staging.length < needed) {
+            staging = new byte[Math.max(needed, Math.max(MIN_STAGING, staging.length * 2))];
+            stagingPacket = new SrtpPacket(staging, 0, 0);
+        }
+        direct.directBuffer().get(direct.offset(), staging, 0, length);
+        stagingPacket.restage(length, needed);
+        return stagingPacket;
+    }
+
+    /** Copies a transformed staging packet back into the direct buffer it was staged from. */
+    final void stageOut(SrtpPacket direct, SrtpPacket staged) {
+        // the limit moves first: an absolute put must stay below it
+        direct.setLength(staged.length());
+        direct.directBuffer().put(direct.offset(), staging, 0, staged.length());
+    }
+
     /** {@return the synchronization source this context is bound to} */
     public final long ssrc() {
         return ssrc;
@@ -103,7 +139,7 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
      *
      * <p>This is the authentication tag for SRTP, and the tag plus the index word for SRTCP. It depends only
      * on the policy, so it can be computed once and used to size buffers up front: if a {@link SrtpPacket}'s
-     * backing array has at least this many spare bytes after the packet, protection transforms it entirely in
+     * backing store has at least this many spare bytes after the packet, protection transforms it entirely in
      * place, without reallocating.
      */
     public abstract int protectionOverhead();

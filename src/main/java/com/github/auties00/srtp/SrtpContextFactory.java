@@ -19,7 +19,7 @@ import java.util.Objects;
  *
  * <p>The factory keeps a private copy of the master key and salt so that callers may wipe their own. Closing
  * the factory overwrites all retained key material with zeros; contexts already produced keep working, as
- * they hold their own references to the derived keys.
+ * they hold their own copies of the derived keys.
  */
 public final class SrtpContextFactory implements AutoCloseable {
     private final SrtpPolicy srtpPolicy;
@@ -143,7 +143,8 @@ public final class SrtpContextFactory implements AutoCloseable {
      * {@link SrtpCryptoContext#protect} run entirely in place, without reallocating.
      */
     public int rtpProtectionOverhead() {
-        return srtpPolicy.authenticationTagLength();
+        // cryptex may also insert a four-byte empty extension when CSRCs are present without one
+        return srtpPolicy.authenticationTagLength() + (srtpPolicy.cryptex() ? 4 : 0);
     }
 
     /**

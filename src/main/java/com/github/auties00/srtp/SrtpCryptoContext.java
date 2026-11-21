@@ -15,11 +15,16 @@ import com.github.auties00.srtp.internal.SrtpKeyDerivation;
  */
 public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
     private static final int SEQUENCE_MIDPOINT = 1 << 15;
+    private static final long MAX_ROLLOVER = 0xFFFFFFFFL;
 
-    private int rollover;
+    /** The rollover counter of the highest index seen, an unsigned 32-bit value. */
+    private long rollover;
+    /** The sequence number of the highest index seen; meaningless until {@link #initialized}. */
     private int highestSequence;
-    private boolean sequenceInitialized;
-    private int guessedRollover;
+    /** Whether a packet has been protected, or authenticated, and so fixed {@link #highestSequence}. */
+    private boolean initialized;
+    /** The rollover counter estimated for the packet being transformed; may be -1 or 2^32, out of range. */
+    private long guessedRollover;
     private long replayWindow;
 
     private final byte[] rolloverBuffer = new byte[4];
@@ -28,7 +33,7 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
     SrtpCryptoContext(long ssrc, int rollover, SrtpPolicy policy, SessionKeys keys,
                       byte[] masterKey, byte[] masterSalt, long keyDerivationRate) {
         super(ssrc, policy, keys, masterKey, masterSalt, keyDerivationRate);
-        this.rollover = rollover;
+        this.rollover = Integer.toUnsignedLong(rollover);
     }
 
     @Override
@@ -50,7 +55,19 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
      * @return {@link SrtpErrorStatus#OK} on success, or a failure status that tells the caller to drop it
      */
     public SrtpErrorStatus protect(SrtpPacket packet) {
-        if (policy.cryptex()) {
+        if (!packet.hasArray()) {
+            var staged = stageIn(packet, protectionOverhead());
+            var status = protectArray(staged);
+            if (status == SrtpErrorStatus.OK) {
+                stageOut(packet, staged);
+            }
+            return status;
+        }
+        return protectArray(packet);
+    }
+
+    private SrtpErrorStatus protectArray(SrtpPacket packet) {
+        if (policy.cryptex() && sendsCryptex(packet)) {
             return protectCryptex(packet);
         }
         var buffer = packet.buffer();
@@ -64,6 +81,10 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         packet.requireTailroom(protectionOverhead());
         var sequenceNumber = RtpUtils.sequenceNumber(buffer, offset);
         var index = guessIndex(sequenceNumber);
+        var admitted = admitOutbound(index);
+        if (admitted != SrtpErrorStatus.OK) {
+            return admitted;
+        }
         selectInterval(index);
 
         switch (policy.encryption()) {
@@ -72,11 +93,11 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
                 ctrCipher.process(iv, buffer, offset + headerLength, length - headerLength);
             }
             case AES_F8 -> {
-                buildF8Iv(buffer, offset, guessedRollover);
+                buildF8Iv(buffer, offset, (int) guessedRollover);
                 f8Cipher.process(iv, buffer, offset + headerLength, length - headerLength);
             }
             case AES_GCM -> {
-                buildGaloisModeIv(guessedRollover, sequenceNumber);
+                buildGaloisModeIv((int) guessedRollover, sequenceNumber);
                 gcmCipher.initEncrypt(iv);
                 gcmCipher.updateAssociatedData(buffer, offset, headerLength);
                 gcmCipher.doFinal(buffer, offset + headerLength, length - headerLength, offset + headerLength);
@@ -89,13 +110,13 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
 
         if (hmac != null) {
             var authenticatedLength = packet.length();
-            writeRollover(guessedRollover);
+            writeRollover((int) guessedRollover);
             hmac.computeTag(buffer, offset, authenticatedLength, rolloverBuffer, buffer,
                     offset + authenticatedLength);
             packet.growLength(tagLength);
         } else if (policy.authentication() == SrtpPolicy.Authentication.AES_GCM) {
             var authenticatedLength = packet.length();
-            buildGaloisModeIv(guessedRollover, sequenceNumber);
+            buildGaloisModeIv((int) guessedRollover, sequenceNumber);
             gcmCipher.initEncrypt(iv);
             gcmCipher.updateAssociatedData(buffer, offset, authenticatedLength);
             gcmCipher.doFinal(buffer, offset + authenticatedLength, 0, offset + authenticatedLength);
@@ -114,7 +135,19 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
      * @return {@link SrtpErrorStatus#OK} on success, or a failure status that tells the caller to drop it
      */
     public SrtpErrorStatus unprotect(SrtpPacket packet) {
-        if (policy.cryptex()) {
+        if (!packet.hasArray()) {
+            var staged = stageIn(packet, 0);
+            var status = unprotectArray(staged);
+            if (status == SrtpErrorStatus.OK) {
+                stageOut(packet, staged);
+            }
+            return status;
+        }
+        return unprotectArray(packet);
+    }
+
+    private SrtpErrorStatus unprotectArray(SrtpPacket packet) {
+        if (policy.cryptex() && receivesCryptex(packet)) {
             return unprotectCryptex(packet);
         }
         var buffer = packet.buffer();
@@ -127,21 +160,18 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         }
         var sequenceNumber = RtpUtils.sequenceNumber(buffer, offset);
         var index = guessIndex(sequenceNumber);
-        selectInterval(index);
-
-        if (policy.receiveReplayProtection()) {
-            var replay = checkReplay(index);
-            if (replay != SrtpErrorStatus.OK) {
-                return replay;
-            }
+        var admitted = admitInbound(index);
+        if (admitted != SrtpErrorStatus.OK) {
+            return admitted;
         }
+        selectInterval(index);
 
         if (policy.encryption() == SrtpPolicy.Encryption.AES_GCM) {
             var dataLength = length - headerLength;
             if (dataLength < GcmCipher.TAG_LENGTH) {
                 return SrtpErrorStatus.INVALID_PACKET;
             }
-            buildGaloisModeIv(guessedRollover, sequenceNumber);
+            buildGaloisModeIv((int) guessedRollover, sequenceNumber);
             gcmCipher.initDecrypt(iv);
             gcmCipher.updateAssociatedData(buffer, offset, headerLength);
             var result = gcmCipher.doFinal(buffer, offset + headerLength, dataLength, offset + headerLength);
@@ -155,7 +185,7 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
                     return SrtpErrorStatus.INVALID_PACKET;
                 }
                 var authenticatedLength = length - tagLength;
-                writeRollover(guessedRollover);
+                writeRollover((int) guessedRollover);
                 hmac.computeTag(buffer, offset, authenticatedLength, rolloverBuffer, computedTag, 0);
                 if (!ConstantTime.equals(computedTag, 0, buffer, offset + authenticatedLength, tagLength)) {
                     return SrtpErrorStatus.AUTH_FAIL;
@@ -167,7 +197,7 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
                     return SrtpErrorStatus.INVALID_PACKET;
                 }
                 var authenticatedLength = length - tagLength;
-                buildGaloisModeIv(guessedRollover, sequenceNumber);
+                buildGaloisModeIv((int) guessedRollover, sequenceNumber);
                 gcmCipher.initDecrypt(iv);
                 gcmCipher.updateAssociatedData(buffer, offset, authenticatedLength);
                 var result = gcmCipher.doFinal(buffer, offset + authenticatedLength, tagLength,
@@ -182,7 +212,7 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
                 buildCounterModeIv(index);
                 ctrCipher.process(iv, buffer, offset + headerLength, length - headerLength);
             } else if (policy.encryption() == SrtpPolicy.Encryption.AES_F8) {
-                buildF8Iv(buffer, offset, guessedRollover);
+                buildF8Iv(buffer, offset, (int) guessedRollover);
                 f8Cipher.process(iv, buffer, offset + headerLength, length - headerLength);
             }
         }
@@ -191,22 +221,57 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         return SrtpErrorStatus.OK;
     }
 
+    /**
+     * Estimates the 48-bit index of a packet from its sequence number and the highest index seen (RFC 3711
+     * Appendix A), recording the estimated rollover counter in {@link #guessedRollover}. The estimate may name the
+     * rollover counter before zero or the one after the last; {@link #admitOutbound} and {@link #admitInbound}
+     * turn those into a status before the index is used.
+     */
     private long guessIndex(int sequenceNumber) {
-        if (!sequenceInitialized) {
-            sequenceInitialized = true;
-            highestSequence = sequenceNumber;
-        }
-        if (highestSequence < SEQUENCE_MIDPOINT) {
-            guessedRollover = sequenceNumber - highestSequence > SEQUENCE_MIDPOINT ? rollover - 1 : rollover;
+        var highest = initialized ? highestSequence : sequenceNumber;
+        if (highest < SEQUENCE_MIDPOINT) {
+            guessedRollover = sequenceNumber - highest > SEQUENCE_MIDPOINT ? rollover - 1 : rollover;
         } else {
-            guessedRollover = highestSequence - SEQUENCE_MIDPOINT > sequenceNumber ? rollover + 1 : rollover;
+            guessedRollover = highest - SEQUENCE_MIDPOINT > sequenceNumber ? rollover + 1 : rollover;
         }
-        return ((long) guessedRollover << 16) | sequenceNumber;
+        return (guessedRollover << 16) | sequenceNumber;
+    }
+
+    /**
+     * {@return whether an outgoing packet with this index may be protected}: never past the last index, and, when
+     * the policy enables send replay protection, never at an index already protected or older than the window
+     */
+    private SrtpErrorStatus admitOutbound(long index) {
+        if (guessedRollover > MAX_ROLLOVER) {
+            return SrtpErrorStatus.KEY_EXPIRED;
+        }
+        if (guessedRollover < 0) {
+            return SrtpErrorStatus.REPLAY_OLD;
+        }
+        return policy.sendReplayProtection() ? checkReplay(index) : SrtpErrorStatus.OK;
+    }
+
+    /**
+     * {@return whether an incoming packet with this index may be authenticated}: never one whose estimated rollover
+     * counter is out of range, and, when the policy enables receive replay protection, never a replay or a packet
+     * older than the window
+     */
+    private SrtpErrorStatus admitInbound(long index) {
+        if (guessedRollover < 0 || guessedRollover > MAX_ROLLOVER) {
+            return SrtpErrorStatus.REPLAY_OLD;
+        }
+        return policy.receiveReplayProtection() ? checkReplay(index) : SrtpErrorStatus.OK;
+    }
+
+    private long localIndex() {
+        return (rollover << 16) | highestSequence;
     }
 
     private SrtpErrorStatus checkReplay(long guessedIndex) {
-        var localIndex = ((long) rollover << 16) | highestSequence;
-        var delta = guessedIndex - localIndex;
+        if (!initialized) {
+            return SrtpErrorStatus.OK;
+        }
+        var delta = guessedIndex - localIndex();
         if (delta > 0) {
             return SrtpErrorStatus.OK;
         }
@@ -219,25 +284,44 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         return SrtpErrorStatus.OK;
     }
 
+    /**
+     * Records a packet that was protected or authenticated. Only an index above the highest one seen moves the
+     * rollover counter and the highest sequence number, so a late packet from before a wrap cannot pull them back;
+     * and the first packet fixes them only once it is authentic, so a forged first packet cannot skew them.
+     */
     private void update(int sequenceNumber, long guessedIndex) {
-        var localIndex = ((long) rollover << 16) | highestSequence;
-        var delta = guessedIndex - localIndex;
-        if (delta > 0) {
-            replayWindow = delta < REPLAY_WINDOW_SIZE ? (replayWindow << delta) | 1L : 1L;
-        } else {
-            replayWindow |= 1L << -delta;
-        }
-        if (sequenceNumber > highestSequence) {
-            highestSequence = sequenceNumber;
-        }
-        if (guessedRollover > rollover) {
+        if (!initialized) {
+            initialized = true;
             rollover = guessedRollover;
             highestSequence = sequenceNumber;
+            replayWindow = 1L;
+            return;
+        }
+        var delta = guessedIndex - localIndex();
+        if (delta > 0) {
+            replayWindow = delta < REPLAY_WINDOW_SIZE ? (replayWindow << delta) | 1L : 1L;
+            rollover = guessedRollover;
+            highestSequence = sequenceNumber;
+        } else if (-delta < REPLAY_WINDOW_SIZE) {
+            replayWindow |= 1L << -delta;
         }
     }
 
+    /**
+     * {@return the rollover counter of the highest index this context has protected or authenticated, an unsigned
+     * 32-bit value}
+     *
+     * <p>Before the first packet it is the rollover counter the context was created with. A session that moves a
+     * stream to new keys, or hands it to another context, carries this value over (RFC 3711 section 3.3.1).
+     *
+     * @since 1.0.1
+     */
+    public long rolloverCounter() {
+        return rollover;
+    }
+
     private void buildCounterModeIv(long index) {
-        var salt = keys.salt();
+        var salt = this.salt;
         System.arraycopy(salt, 0, iv, 0, salt.length);
         iv[14] = 0;
         iv[15] = 0;
@@ -254,7 +338,7 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
     }
 
     private void buildGaloisModeIv(int rolloverCounter, int sequenceNumber) {
-        var salt = keys.salt();
+        var salt = this.salt;
         System.arraycopy(salt, 0, iv, 0, salt.length);
         iv[2] ^= (byte) (ssrc >>> 24);
         iv[3] ^= (byte) (ssrc >>> 16);
@@ -292,6 +376,13 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         }
 
         packet.requireTailroom(protectionOverhead());
+        var sequenceNumber = RtpUtils.sequenceNumber(buffer, offset);
+        var index = guessIndex(sequenceNumber);
+        var admitted = admitOutbound(index);
+        if (admitted != SrtpErrorStatus.OK) {
+            return admitted;
+        }
+        selectInterval(index);
 
         // CSRCs but no extension: insert an empty cryptex extension so the encrypted CSRCs are signalled
         if (!hasExtension && csrcLength > 0) {
@@ -304,10 +395,6 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
             packet.growLength(4);
             hasExtension = true;
         }
-
-        var sequenceNumber = RtpUtils.sequenceNumber(buffer, offset);
-        var index = guessIndex(sequenceNumber);
-        selectInterval(index);
 
         var region1Offset = offset + RtpUtils.FIXED_HEADER_LENGTH;
         var region1Length = csrcLength;
@@ -327,7 +414,7 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         var region2Length = offset + length - region2Offset;
 
         if (policy.encryption() == SrtpPolicy.Encryption.AES_GCM) {
-            buildGaloisModeIv(guessedRollover, sequenceNumber);
+            buildGaloisModeIv((int) guessedRollover, sequenceNumber);
             if (region1Length == 0) {
                 gcmCipher.initEncrypt(iv);
                 gcmCipher.updateAssociatedData(buffer, offset, RtpUtils.FIXED_HEADER_LENGTH);
@@ -342,7 +429,9 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
                 System.arraycopy(buffer, region2Offset, scratch, region1Length, region2Length);
                 gcmCipher.initEncrypt(iv);
                 gcmCipher.updateAssociatedData(buffer, offset, RtpUtils.FIXED_HEADER_LENGTH);
-                gcmCipher.updateAssociatedData(buffer, extensionOffset, 4);
+                if (hasExtension) {
+                    gcmCipher.updateAssociatedData(buffer, extensionOffset, 4);
+                }
                 gcmCipher.doFinal(scratch, 0, total, 0);
                 System.arraycopy(scratch, 0, buffer, region1Offset, region1Length);
                 System.arraycopy(scratch, region1Length, buffer, region2Offset, region2Length);
@@ -362,7 +451,7 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
 
         if (hmac != null) {
             var authenticatedLength = packet.length();
-            writeRollover(guessedRollover);
+            writeRollover((int) guessedRollover);
             hmac.computeTag(buffer, offset, authenticatedLength, rolloverBuffer, buffer,
                     offset + authenticatedLength);
             packet.growLength(tagLength);
@@ -380,16 +469,17 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         }
         var csrcLength = 4 * RtpUtils.csrcCount(buffer, offset);
         var hasExtension = RtpUtils.hasExtension(buffer, offset);
+        if (length < RtpUtils.FIXED_HEADER_LENGTH + csrcLength) {
+            return SrtpErrorStatus.INVALID_PACKET;
+        }
 
         var sequenceNumber = RtpUtils.sequenceNumber(buffer, offset);
         var index = guessIndex(sequenceNumber);
-        selectInterval(index);
-        if (policy.receiveReplayProtection()) {
-            var replay = checkReplay(index);
-            if (replay != SrtpErrorStatus.OK) {
-                return replay;
-            }
+        var admitted = admitInbound(index);
+        if (admitted != SrtpErrorStatus.OK) {
+            return admitted;
         }
+        selectInterval(index);
 
         var region1Offset = offset + RtpUtils.FIXED_HEADER_LENGTH;
         var region1Length = csrcLength;
@@ -411,7 +501,7 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
             if (region2Length < 0) {
                 return SrtpErrorStatus.INVALID_PACKET;
             }
-            buildGaloisModeIv(guessedRollover, sequenceNumber);
+            buildGaloisModeIv((int) guessedRollover, sequenceNumber);
             if (region1Length == 0) {
                 gcmCipher.initDecrypt(iv);
                 gcmCipher.updateAssociatedData(buffer, offset, RtpUtils.FIXED_HEADER_LENGTH);
@@ -432,7 +522,9 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
                         GcmCipher.TAG_LENGTH);
                 gcmCipher.initDecrypt(iv);
                 gcmCipher.updateAssociatedData(buffer, offset, RtpUtils.FIXED_HEADER_LENGTH);
-                gcmCipher.updateAssociatedData(buffer, extensionOffset, 4);
+                if (hasExtension) {
+                    gcmCipher.updateAssociatedData(buffer, extensionOffset, 4);
+                }
                 var result = gcmCipher.doFinal(scratch, 0, total + GcmCipher.TAG_LENGTH, 0);
                 if (result < 0) {
                     return SrtpErrorStatus.AUTH_FAIL;
@@ -453,7 +545,7 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         }
         if (hmac != null) {
             var authenticatedLength = length - tagLength;
-            writeRollover(guessedRollover);
+            writeRollover((int) guessedRollover);
             hmac.computeTag(buffer, offset, authenticatedLength, rolloverBuffer, computedTag, 0);
             if (!ConstantTime.equals(computedTag, 0, buffer, offset + authenticatedLength, tagLength)) {
                 return SrtpErrorStatus.AUTH_FAIL;
@@ -474,6 +566,46 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         }
         update(sequenceNumber, index);
         return SrtpErrorStatus.OK;
+    }
+
+    /**
+     * {@return whether an outgoing packet is protected with cryptex}: every packet is, unless its header extension
+     * uses a profile other than the two of RFC 8285, which RFC 9335 section 5.1 forbids cryptex to encrypt
+     */
+    private static boolean sendsCryptex(SrtpPacket packet) {
+        var buffer = packet.buffer();
+        var offset = packet.offset();
+        var extensionOffset = offset + RtpUtils.FIXED_HEADER_LENGTH + 4 * RtpUtils.csrcCount(buffer, offset);
+        if (packet.length() < RtpUtils.FIXED_HEADER_LENGTH || !RtpUtils.hasExtension(buffer, offset)
+                || extensionOffset + 4 > offset + packet.length()) {
+            return true;
+        }
+        var profile = RtpUtils.readShort(buffer, extensionOffset);
+        return profile == RtpUtils.PROFILE_ONE_BYTE || (profile & 0xFFF0) == RtpUtils.PROFILE_TWO_BYTE;
+    }
+
+    /**
+     * {@return whether an incoming packet was protected with cryptex}: a sender chooses per packet (RFC 9335 section
+     * 4), and marks its choice with the extension profile (section 5.2). A packet with CSRCs and no extension, or with
+     * an extension whose profile is not a cryptex one, was protected as plain SRTP; a packet with neither is protected
+     * the same way either way.
+     */
+    private static boolean receivesCryptex(SrtpPacket packet) {
+        var buffer = packet.buffer();
+        var offset = packet.offset();
+        if (packet.length() < RtpUtils.FIXED_HEADER_LENGTH) {
+            return true;
+        }
+        var csrcLength = 4 * RtpUtils.csrcCount(buffer, offset);
+        if (!RtpUtils.hasExtension(buffer, offset)) {
+            return csrcLength == 0;
+        }
+        var extensionOffset = offset + RtpUtils.FIXED_HEADER_LENGTH + csrcLength;
+        if (extensionOffset + 4 > offset + packet.length()) {
+            return true;
+        }
+        var profile = RtpUtils.readShort(buffer, extensionOffset);
+        return profile == RtpUtils.CRYPTEX_ONE_BYTE || profile == RtpUtils.CRYPTEX_TWO_BYTE;
     }
 
     private byte[] scratch(int size) {

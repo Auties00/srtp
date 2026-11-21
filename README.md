@@ -20,7 +20,7 @@ way WebRTC, SIP and other real-time media stacks require. It is a spiritual succ
 <dependency>
     <groupId>com.github.auties00</groupId>
     <artifactId>srtp</artifactId>
-    <version>1.0.0</version>
+    <version>1.0.1</version>
 </dependency>
 ```
 
@@ -94,9 +94,19 @@ the tag that protection appends and unprotection removes. Size the backing array
 rejected with an `IllegalArgumentException` rather than being silently reallocated, and the array is never
 replaced, so `buffer()` stays valid across calls.
 
+A packet can also live in a `ByteBuffer`, heap or direct: `new SrtpPacket(buffer)` covers the bytes from
+the buffer's position to its limit, protection grows into the room between the limit and the capacity, and
+every transform moves the limit to the end of the result, so the buffer can be handed straight to a
+`DatagramChannel`. A heap buffer is transformed in its array; a direct one through a reusable array owned by
+the context, one bounded copy each way, because the JDK's AES intrinsics work on arrays. Neither path
+allocates per packet beyond what the JDK's own AES-GCM or AES-CTR initialization allocates.
+
 Per-packet failures (a bad tag, a replayed packet, a malformed packet) are returned as an
 `SrtpErrorStatus`, never thrown, so the receive path never pays for a stack trace when a packet is simply
 dropped. `SrtpException` is reserved for set-up problems such as a key of the wrong length.
+`KEY_EXPIRED` tells a sender that its keys have protected the last index they may (2^48 SRTP or 2^31
+SRTCP packets) and the session must be re-keyed. `SrtpTransformer` creates the context of a source it has not
+seen before only once that source's first packet authenticates, and `removeSource` forgets a source.
 
 ## Supported crypto suites
 
@@ -130,7 +140,9 @@ or DTLS-SRTP suite name, so each is configured on the policy rather than selecte
   default rate of 0 (derive once) is what every standard session uses.
 
 Each of these is verified against its published test vectors: RFC 9335 Appendix A for cryptex, the RFC 3711
-vector for f8, and RFC 3711 / RFC 6188 for key derivation.
+vector for f8, RFC 3711 / RFC 6188 for key derivation, and RFC 7714 sections 16 and 17 for AES-GCM, including
+the tagging-only forms. A cryptex receiver also accepts packets its peer chose to protect without cryptex, as
+RFC 9335 lets a sender decide per packet.
 
 ## Scope
 

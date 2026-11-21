@@ -1,10 +1,8 @@
 package com.github.auties00.srtp;
 
 import com.github.auties00.srtp.internal.RtpUtils;
+import com.github.auties00.srtp.internal.SourceTable;
 import com.github.auties00.srtp.internal.SrtcpUtils;
-
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * A high-level facade that protects and unprotects whole streams without the caller having to track a context
@@ -15,14 +13,18 @@ import java.util.concurrent.ConcurrentHashMap;
  * point for a session that multiplexes several sources; a caller that wants full control over context
  * lifetime and rollover counters can use {@link SrtpContextFactory} directly.
  *
- * <p>Contexts for different sources are held in concurrent maps, so packets from different sources may be
- * processed on different threads. A single source, however, is a single ordered stream: do not drive the same
- * source from more than one thread at a time.
+ * <p>Contexts for different sources are held in concurrent tables keyed by the primitive source identifier,
+ * whose lookups take no lock and allocate nothing, so packets from different sources may be processed on
+ * different threads. A single source, however, is a single ordered stream: do not drive the same source from
+ * more than one thread at a time.
+ *
+ * <p>An unprotected packet from a source not seen before creates a context only once it authenticates, so packets
+ * forged with arbitrary sources cannot grow the tables.
  */
 public final class SrtpTransformer implements AutoCloseable {
     private final SrtpContextFactory factory;
-    private final Map<Long, SrtpCryptoContext> rtpContexts = new ConcurrentHashMap<>();
-    private final Map<Long, SrtcpCryptoContext> rtcpContexts = new ConcurrentHashMap<>();
+    private final SourceTable<SrtpCryptoContext> rtpContexts = new SourceTable<>();
+    private final SourceTable<SrtcpCryptoContext> rtcpContexts = new SourceTable<>();
 
     /**
      * Creates a transformer for a standard crypto suite.
@@ -55,7 +57,7 @@ public final class SrtpTransformer implements AutoCloseable {
         if (packet.length() < RtpUtils.FIXED_HEADER_LENGTH) {
             return SrtpErrorStatus.INVALID_PACKET;
         }
-        return rtpContext(RtpUtils.ssrc(packet.buffer(), packet.offset())).protect(packet);
+        return rtpContexts.computeIfAbsent(rtpSsrc(packet), factory::newRtpContext).protect(packet);
     }
 
     /**
@@ -68,7 +70,17 @@ public final class SrtpTransformer implements AutoCloseable {
         if (packet.length() < RtpUtils.FIXED_HEADER_LENGTH) {
             return SrtpErrorStatus.INVALID_PACKET;
         }
-        return rtpContext(RtpUtils.ssrc(packet.buffer(), packet.offset())).unprotect(packet);
+        var ssrc = rtpSsrc(packet);
+        var context = rtpContexts.get(ssrc);
+        if (context != null) {
+            return context.unprotect(packet);
+        }
+        var candidate = factory.newRtpContext(ssrc);
+        var status = candidate.unprotect(packet);
+        if (status == SrtpErrorStatus.OK) {
+            rtpContexts.putIfAbsent(ssrc, candidate);
+        }
+        return status;
     }
 
     /**
@@ -81,7 +93,7 @@ public final class SrtpTransformer implements AutoCloseable {
         if (packet.length() < SrtcpUtils.HEADER_LENGTH) {
             return SrtpErrorStatus.INVALID_PACKET;
         }
-        return rtcpContext(SrtcpUtils.ssrc(packet.buffer(), packet.offset())).protect(packet);
+        return rtcpContexts.computeIfAbsent(rtcpSsrc(packet), factory::newRtcpContext).protect(packet);
     }
 
     /**
@@ -94,7 +106,17 @@ public final class SrtpTransformer implements AutoCloseable {
         if (packet.length() < SrtcpUtils.HEADER_LENGTH) {
             return SrtpErrorStatus.INVALID_PACKET;
         }
-        return rtcpContext(SrtcpUtils.ssrc(packet.buffer(), packet.offset())).unprotect(packet);
+        var ssrc = rtcpSsrc(packet);
+        var context = rtcpContexts.get(ssrc);
+        if (context != null) {
+            return context.unprotect(packet);
+        }
+        var candidate = factory.newRtcpContext(ssrc);
+        var status = candidate.unprotect(packet);
+        if (status == SrtpErrorStatus.OK) {
+            rtcpContexts.putIfAbsent(ssrc, candidate);
+        }
+        return status;
     }
 
     /** {@return the factory backing this transformer} */
@@ -108,11 +130,52 @@ public final class SrtpTransformer implements AutoCloseable {
         factory.close();
     }
 
-    private SrtpCryptoContext rtpContext(long ssrc) {
-        return rtpContexts.computeIfAbsent(ssrc, factory::newRtpContext);
+    /**
+     * Forgets the RTP and RTCP contexts of a source, for example once it sent an RTCP BYE. A later packet of the
+     * source starts a fresh context, with a fresh replay window, from rollover counter zero.
+     *
+     * @param ssrc the synchronization source, an unsigned 32-bit value
+     * @return whether the source had a context
+     * @since 1.0.1
+     */
+    public boolean removeSource(long ssrc) {
+        var rtp = rtpContexts.remove(ssrc) != null;
+        var rtcp = rtcpContexts.remove(ssrc) != null;
+        return rtp || rtcp;
     }
 
-    private SrtcpCryptoContext rtcpContext(long ssrc) {
-        return rtcpContexts.computeIfAbsent(ssrc, factory::newRtcpContext);
+    /**
+     * {@return the number of sources with an RTP or an RTCP context}
+     *
+     * @since 1.0.1
+     */
+    public int sourceCount() {
+        var count = rtpContexts.size();
+        var counted = new long[]{count};
+        rtcpContexts.forEach(context -> {
+            if (rtpContexts.get(context.ssrc()) == null) {
+                counted[0]++;
+            }
+        });
+        return (int) counted[0];
+    }
+
+    private static long rtpSsrc(SrtpPacket packet) {
+        if (packet.hasArray()) {
+            return RtpUtils.ssrc(packet.buffer(), packet.offset());
+        }
+        return bigEndianInt(packet.directBuffer(), packet.offset() + 8);
+    }
+
+    private static long rtcpSsrc(SrtpPacket packet) {
+        if (packet.hasArray()) {
+            return SrtcpUtils.ssrc(packet.buffer(), packet.offset());
+        }
+        return bigEndianInt(packet.directBuffer(), packet.offset() + 4);
+    }
+
+    private static long bigEndianInt(java.nio.ByteBuffer buffer, int index) {
+        var value = buffer.getInt(index);
+        return Integer.toUnsignedLong(buffer.order() == java.nio.ByteOrder.BIG_ENDIAN ? value : Integer.reverseBytes(value));
     }
 }

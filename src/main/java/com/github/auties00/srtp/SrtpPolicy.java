@@ -70,6 +70,10 @@ public record SrtpPolicy(
                 || saltLength < 0) {
             throw new IllegalArgumentException("policy lengths must be non-negative");
         }
+        if ((encryption == Encryption.AES_GCM || authentication == Authentication.AES_GCM)
+                && authenticationTagLength != 16) {
+            throw new IllegalArgumentException("AES-GCM requires a 16-byte authentication tag");
+        }
         if (cryptex && encryption != Encryption.AES_CTR && encryption != Encryption.AES_GCM) {
             throw new IllegalArgumentException("cryptex requires AES_CTR or AES_GCM encryption");
         }

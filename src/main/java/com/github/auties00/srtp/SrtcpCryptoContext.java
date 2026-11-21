@@ -43,10 +43,27 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
      * Encrypts and authenticates an RTCP packet in place, turning it into an SRTCP packet. The packet grows
      * by the index word and the tag.
      *
+     * <p>Under AES-GCM, and under GMAC authentication without encryption, the packet is laid out as RFC 7714
+     * section 9.1 requires: the tag precedes the index word. Under the RFC 3711 transforms the index word precedes
+     * the tag.
+     *
      * @param packet the RTCP packet to protect
-     * @return {@link SrtpErrorStatus#OK} on success, or a failure status that tells the caller to drop it
+     * @return {@link SrtpErrorStatus#OK} on success, {@link SrtpErrorStatus#KEY_EXPIRED} once the 31-bit index
+     * space is used up, or another failure status that tells the caller to drop it
      */
     public SrtpErrorStatus protect(SrtpPacket packet) {
+        if (!packet.hasArray()) {
+            var staged = stageIn(packet, protectionOverhead());
+            var status = protectArray(staged);
+            if (status == SrtpErrorStatus.OK) {
+                stageOut(packet, staged);
+            }
+            return status;
+        }
+        return protectArray(packet);
+    }
+
+    private SrtpErrorStatus protectArray(SrtpPacket packet) {
         var buffer = packet.buffer();
         var offset = packet.offset();
         var length = packet.length();
@@ -56,6 +73,9 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
         packet.requireTailroom(protectionOverhead());
 
         var index = nextIndex();
+        if (index < 0) {
+            return SrtpErrorStatus.KEY_EXPIRED;
+        }
         selectInterval(index);
         var encrypt = policy.encryption() != SrtpPolicy.Encryption.NULL;
         var indexWord = (encrypt ? SrtcpUtils.ENCRYPTED_FLAG : 0) | index;
@@ -70,6 +90,26 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
                     length - SrtcpUtils.HEADER_LENGTH, offset + SrtcpUtils.HEADER_LENGTH);
             RtpUtils.writeInt(buffer, offset + SrtcpUtils.HEADER_LENGTH + written, indexWord);
             packet.growLength(GcmCipher.TAG_LENGTH + 4);
+            return SrtpErrorStatus.OK;
+        }
+
+        if (policy.authentication() == SrtpPolicy.Authentication.AES_GCM) {
+            // GMAC only: the whole packet and the index word are authenticated, the tag sits before the index word
+            RtpUtils.writeInt(indexBuffer, 0, indexWord);
+            if (policy.encryption() == SrtpPolicy.Encryption.AES_CTR) {
+                buildCounterModeIv(index);
+                ctrCipher.process(iv, buffer, offset + SrtcpUtils.HEADER_LENGTH, length - SrtcpUtils.HEADER_LENGTH);
+            } else if (policy.encryption() == SrtpPolicy.Encryption.AES_F8) {
+                buildF8Iv(buffer, offset, indexWord);
+                f8Cipher.process(iv, buffer, offset + SrtcpUtils.HEADER_LENGTH, length - SrtcpUtils.HEADER_LENGTH);
+            }
+            buildGaloisModeIv(index);
+            gcmCipher.initEncrypt(iv);
+            gcmCipher.updateAssociatedData(buffer, offset, length);
+            gcmCipher.updateAssociatedData(indexBuffer, 0, 4);
+            gcmCipher.doFinal(buffer, offset + length, 0, offset + length);
+            RtpUtils.writeInt(buffer, offset + length + tagLength, indexWord);
+            packet.growLength(tagLength + 4);
             return SrtpErrorStatus.OK;
         }
 
@@ -90,15 +130,7 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
             var authenticatedLength = packet.length();
             hmac.computeTag(buffer, offset, authenticatedLength, null, buffer, offset + authenticatedLength);
             packet.growLength(tagLength);
-        } else if (policy.authentication() == SrtpPolicy.Authentication.AES_GCM) {
-            var authenticatedLength = packet.length();
-            buildGaloisModeIv(index);
-            gcmCipher.initEncrypt(iv);
-            gcmCipher.updateAssociatedData(buffer, offset, authenticatedLength);
-            gcmCipher.doFinal(buffer, offset + authenticatedLength, 0, offset + authenticatedLength);
-            packet.growLength(tagLength);
         }
-
         return SrtpErrorStatus.OK;
     }
 
@@ -106,102 +138,133 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
      * Authenticates and decrypts an SRTCP packet in place, turning it back into an RTCP packet. The packet
      * shrinks by the index word and the tag.
      *
+     * <p>A packet whose index word has the encryption flag clear was authenticated but not encrypted by its sender,
+     * which RFC 3711 and RFC 7714 both allow; its payload is left as it is.
+     *
      * @param packet the SRTCP packet to unprotect
      * @return {@link SrtpErrorStatus#OK} on success, or a failure status that tells the caller to drop it
      */
     public SrtpErrorStatus unprotect(SrtpPacket packet) {
+        if (!packet.hasArray()) {
+            var staged = stageIn(packet, 0);
+            var status = unprotectArray(staged);
+            if (status == SrtpErrorStatus.OK) {
+                stageOut(packet, staged);
+            }
+            return status;
+        }
+        return unprotectArray(packet);
+    }
+
+    private SrtpErrorStatus unprotectArray(SrtpPacket packet) {
+        if (gcmCipher != null) {
+            return unprotectGalois(packet);
+        }
         var buffer = packet.buffer();
         var offset = packet.offset();
         var length = packet.length();
-
-        if (keyDerivationRate != 0) {
-            var indexPosition = policy.encryption() == SrtpPolicy.Encryption.AES_GCM
-                    ? offset + length - SrtcpUtils.INDEX_LENGTH
-                    : offset + length - tagLength - SrtcpUtils.INDEX_LENGTH;
-            if (indexPosition >= offset + SrtcpUtils.HEADER_LENGTH) {
-                selectInterval(RtpUtils.readInt(buffer, indexPosition) & SrtcpUtils.INDEX_MASK);
-            }
-        }
-
-        if (policy.encryption() == SrtpPolicy.Encryption.AES_GCM) {
-            if (length < SrtcpUtils.HEADER_LENGTH + GcmCipher.TAG_LENGTH + 4) {
-                return SrtpErrorStatus.INVALID_PACKET;
-            }
-            var indexWord = RtpUtils.readInt(buffer, offset + length - 4);
-            var index = indexWord & SrtcpUtils.INDEX_MASK;
-            if (policy.receiveReplayProtection()) {
-                var replay = checkReplay(index);
-                if (replay != SrtpErrorStatus.OK) {
-                    return replay;
-                }
-            }
-            buildGaloisModeIv(index);
-            gcmCipher.initDecrypt(iv);
-            gcmCipher.updateAssociatedData(buffer, offset, SrtcpUtils.HEADER_LENGTH);
-            gcmCipher.updateAssociatedData(buffer, offset + length - 4, 4);
-            var dataLength = length - SrtcpUtils.HEADER_LENGTH - 4;
-            var result = gcmCipher.doFinal(buffer, offset + SrtcpUtils.HEADER_LENGTH, dataLength,
-                    offset + SrtcpUtils.HEADER_LENGTH);
-            if (result < 0) {
-                return SrtpErrorStatus.AUTH_FAIL;
-            }
-            packet.shrinkLength(GcmCipher.TAG_LENGTH + 4);
-            updateReplay(index);
-            return SrtpErrorStatus.OK;
-        }
-
         if (length < SrtcpUtils.HEADER_LENGTH + 4 + tagLength) {
             return SrtpErrorStatus.INVALID_PACKET;
         }
-        if (hmac != null) {
-            var authenticatedLength = length - tagLength;
-            hmac.computeTag(buffer, offset, authenticatedLength, null, computedTag, 0);
-            if (!ConstantTime.equals(computedTag, 0, buffer, offset + authenticatedLength, tagLength)) {
-                return SrtpErrorStatus.AUTH_FAIL;
-            }
-            packet.shrinkLength(tagLength);
-            length = packet.length();
-        } else if (policy.authentication() == SrtpPolicy.Authentication.AES_GCM) {
-            var authenticatedLength = length - tagLength;
-            var gmacIndex = RtpUtils.readInt(buffer, offset + authenticatedLength - 4) & SrtcpUtils.INDEX_MASK;
-            buildGaloisModeIv(gmacIndex);
-            gcmCipher.initDecrypt(iv);
-            gcmCipher.updateAssociatedData(buffer, offset, authenticatedLength);
-            var result = gcmCipher.doFinal(buffer, offset + authenticatedLength, tagLength,
-                    offset + authenticatedLength);
-            if (result < 0) {
-                return SrtpErrorStatus.AUTH_FAIL;
-            }
-            packet.shrinkLength(tagLength);
-            length = packet.length();
-        }
-
-        var indexWord = RtpUtils.readInt(buffer, offset + length - 4);
+        var indexWord = RtpUtils.readInt(buffer, offset + length - tagLength - 4);
         var index = indexWord & SrtcpUtils.INDEX_MASK;
-        var encrypted = (indexWord & SrtcpUtils.ENCRYPTED_FLAG) != 0;
         if (policy.receiveReplayProtection()) {
             var replay = checkReplay(index);
             if (replay != SrtpErrorStatus.OK) {
                 return replay;
             }
         }
+        selectInterval(index);
+        if (hmac != null) {
+            var authenticatedLength = length - tagLength;
+            hmac.computeTag(buffer, offset, authenticatedLength, null, computedTag, 0);
+            if (!ConstantTime.equals(computedTag, 0, buffer, offset + authenticatedLength, tagLength)) {
+                return SrtpErrorStatus.AUTH_FAIL;
+            }
+        }
+        var encrypted = (indexWord & SrtcpUtils.ENCRYPTED_FLAG) != 0;
+        var payloadLength = length - tagLength - 4 - SrtcpUtils.HEADER_LENGTH;
         if (encrypted && policy.encryption() == SrtpPolicy.Encryption.AES_CTR) {
             buildCounterModeIv(index);
-            ctrCipher.process(iv, buffer, offset + SrtcpUtils.HEADER_LENGTH,
-                    length - SrtcpUtils.HEADER_LENGTH - 4);
+            ctrCipher.process(iv, buffer, offset + SrtcpUtils.HEADER_LENGTH, payloadLength);
         } else if (encrypted && policy.encryption() == SrtpPolicy.Encryption.AES_F8) {
             buildF8Iv(buffer, offset, indexWord);
-            f8Cipher.process(iv, buffer, offset + SrtcpUtils.HEADER_LENGTH,
-                    length - SrtcpUtils.HEADER_LENGTH - 4);
+            f8Cipher.process(iv, buffer, offset + SrtcpUtils.HEADER_LENGTH, payloadLength);
         }
-        packet.shrinkLength(4);
+        packet.shrinkLength(tagLength + 4);
         updateReplay(index);
         return SrtpErrorStatus.OK;
     }
 
+    /**
+     * Unprotects a packet laid out as RFC 7714 section 9.1 requires, the tag before the index word: one encrypted
+     * with AES-GCM, or one only tagged, with the encryption flag clear, under AES-GCM or GMAC authentication.
+     */
+    private SrtpErrorStatus unprotectGalois(SrtpPacket packet) {
+        var buffer = packet.buffer();
+        var offset = packet.offset();
+        var length = packet.length();
+        if (length < SrtcpUtils.HEADER_LENGTH + tagLength + 4) {
+            return SrtpErrorStatus.INVALID_PACKET;
+        }
+        var indexOffset = offset + length - 4;
+        var indexWord = RtpUtils.readInt(buffer, indexOffset);
+        var index = indexWord & SrtcpUtils.INDEX_MASK;
+        var encrypted = (indexWord & SrtcpUtils.ENCRYPTED_FLAG) != 0;
+        if (encrypted && policy.encryption() == SrtpPolicy.Encryption.NULL) {
+            // the flag claims an encryption this policy has no key for
+            return SrtpErrorStatus.INVALID_PACKET;
+        }
+        if (policy.receiveReplayProtection()) {
+            var replay = checkReplay(index);
+            if (replay != SrtpErrorStatus.OK) {
+                return replay;
+            }
+        }
+        selectInterval(index);
+        var bodyLength = length - SrtcpUtils.HEADER_LENGTH - tagLength - 4;
+        buildGaloisModeIv(index);
+        gcmCipher.initDecrypt(iv);
+        int result;
+        if (encrypted && policy.encryption() == SrtpPolicy.Encryption.AES_GCM) {
+            gcmCipher.updateAssociatedData(buffer, offset, SrtcpUtils.HEADER_LENGTH);
+            gcmCipher.updateAssociatedData(buffer, indexOffset, 4);
+            result = gcmCipher.doFinal(buffer, offset + SrtcpUtils.HEADER_LENGTH, bodyLength + tagLength,
+                    offset + SrtcpUtils.HEADER_LENGTH);
+        } else {
+            var authenticatedLength = length - tagLength - 4;
+            gcmCipher.updateAssociatedData(buffer, offset, authenticatedLength);
+            gcmCipher.updateAssociatedData(buffer, indexOffset, 4);
+            result = gcmCipher.doFinal(buffer, offset + authenticatedLength, tagLength, offset + authenticatedLength);
+            if (result >= 0 && encrypted) {
+                if (policy.encryption() == SrtpPolicy.Encryption.AES_CTR) {
+                    buildCounterModeIv(index);
+                    ctrCipher.process(iv, buffer, offset + SrtcpUtils.HEADER_LENGTH, bodyLength);
+                } else if (policy.encryption() == SrtpPolicy.Encryption.AES_F8) {
+                    buildF8Iv(buffer, offset, indexWord);
+                    f8Cipher.process(iv, buffer, offset + SrtcpUtils.HEADER_LENGTH, bodyLength);
+                }
+            }
+        }
+        if (result < 0) {
+            return SrtpErrorStatus.AUTH_FAIL;
+        }
+        packet.shrinkLength(tagLength + 4);
+        updateReplay(index);
+        return SrtpErrorStatus.OK;
+    }
+
+    /** Makes {@code index}, between 1 and {@code 2^31 - 1}, the next SRTCP index to send; for tests only. */
+    void setNextIndexForTesting(int index) {
+        sentIndex = index - 1;
+    }
+
+    /** {@return the next SRTCP index to send, or -1 once the 31-bit index space is used up} */
     private int nextIndex() {
-        sentIndex = (sentIndex + 1) & SrtcpUtils.INDEX_MASK;
-        return sentIndex;
+        if (sentIndex == SrtcpUtils.INDEX_MASK) {
+            return -1;
+        }
+        return ++sentIndex;
     }
 
     private SrtpErrorStatus checkReplay(int index) {
@@ -232,13 +295,13 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
         if (delta > 0) {
             replayWindow = delta < REPLAY_WINDOW_SIZE ? (replayWindow << delta) | 1L : 1L;
             highestIndex = index;
-        } else {
+        } else if (-delta < REPLAY_WINDOW_SIZE) {
             replayWindow |= 1L << -delta;
         }
     }
 
     private void buildCounterModeIv(int index) {
-        var salt = keys.salt();
+        var salt = this.salt;
         System.arraycopy(salt, 0, iv, 0, salt.length);
         iv[14] = 0;
         iv[15] = 0;
@@ -253,7 +316,7 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
     }
 
     private void buildGaloisModeIv(int index) {
-        var salt = keys.salt();
+        var salt = this.salt;
         System.arraycopy(salt, 0, iv, 0, salt.length);
         iv[2] ^= (byte) (ssrc >>> 24);
         iv[3] ^= (byte) (ssrc >>> 16);
