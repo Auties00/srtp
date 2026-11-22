@@ -88,6 +88,22 @@
                 <configuration>
                     <argLine>--add-modules jdk.management --add-reads com.github.auties00.srtp=java.management,jdk.management</argLine>
                 </configuration>
+                <executions>
+                    <!-- The suite again on the built-in SHA-1 engine, which the default selection leaves unused on a
+                         processor with SHA instructions -->
+                    <execution>
+                        <id>builtin-sha1</id>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <systemPropertyVariables>
+                                <com.github.auties00.srtp.sha1>builtin</com.github.auties00.srtp.sha1>
+                            </systemPropertyVariables>
+                            <reportsDirectory>${project.build.directory}/surefire-reports-builtin-sha1</reportsDirectory>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
         </plugins>
     </build>

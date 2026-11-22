@@ -129,6 +129,14 @@ seen before only once that source's first packet authenticates, and `removeSourc
 
 A `SrtpPolicy` can also be constructed directly for a non-standard combination.
 
+HMAC-SHA1 runs on one of two SHA-1 engines. The built-in one keeps the hash states after the two padded keys, so
+a packet costs two fewer SHA-1 blocks (four instead of six for a 160-byte audio packet); the JDK's digest absorbs
+the keys again for every packet, but HotSpot compiles it to the processor's SHA instructions, which are several
+times faster than Java code. The built-in engine is the default where the processor is known to have no SHA-1
+instructions (Linux on an x86 processor without `sha_ni` or an ARM one without `sha1` in `/proc/cpuinfo`), the
+JDK's everywhere else; `-Dcom.github.auties00.srtp.sha1=builtin` or `=jdk` chooses one explicitly, the former
+being the faster choice on Intel Core and Xeon processors before Ice Lake and AMD ones before Zen.
+
 ## Advanced policies
 
 Beyond the negotiable suites above, `SrtpPolicy` unlocks four further capabilities. None has a standard SDES
