@@ -159,6 +159,34 @@ public final class SrtpPacket {
                 + (buffer == null ? ", direct" : "") + ']';
     }
 
+    /** {@return the number of bytes the backing store holds from the first live byte on} */
+    int capacity() {
+        return end - offset;
+    }
+
+    /**
+     * Replaces the live region with a copy of another packet's.
+     *
+     * @throws IllegalArgumentException if this packet's backing store cannot hold the other's live bytes
+     */
+    void copyFrom(SrtpPacket other) {
+        var count = other.length;
+        if (capacity() < count) {
+            throw new IllegalArgumentException("SrtpPacket backing store is too small: " + count
+                    + " byte(s) to copy but only " + capacity() + " are available");
+        }
+        setLength(count);
+        if (buffer != null && other.buffer != null) {
+            System.arraycopy(other.buffer, other.offset, buffer, offset, count);
+        } else if (buffer != null) {
+            other.source.get(other.offset, buffer, offset, count);
+        } else if (other.buffer != null) {
+            source.put(offset, other.buffer, other.offset, count);
+        } else {
+            source.put(offset, other.source, other.offset, count);
+        }
+    }
+
     /** {@return the number of spare bytes after the live region} */
     int tailroom() {
         return end - (offset + length);

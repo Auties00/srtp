@@ -120,6 +120,30 @@ public final class SrtpTransformer implements AutoCloseable {
     }
 
     /**
+     * Protects an outgoing RTP packet into another packet, routed by its synchronization source, leaving the
+     * source unchanged; see {@link SrtpCryptoContext#protect(SrtpPacket, SrtpPacket)}.
+     *
+     * @param source      the RTP packet to protect, not modified
+     * @param destination where the SRTP packet is written
+     * @return the outcome of the transformation
+     * @throws IllegalArgumentException if the destination's backing store is too small
+     * @since 1.0.1
+     */
+    public SrtpErrorStatus protectRtp(SrtpPacket source, SrtpPacket destination) {
+        if (source.length() < RtpUtils.FIXED_HEADER_LENGTH) {
+            return SrtpErrorStatus.INVALID_PACKET;
+        }
+        var ssrc = rtpSsrc(source);
+        var context = rtpContexts.get(ssrc);
+        if (context == null) {
+            context = rtpContexts.computeIfAbsent(ssrc, this::newProtectingRtp);
+        } else if (!context.protecting) {
+            context.protecting = true;
+        }
+        return context.protect(source, destination);
+    }
+
+    /**
      * Unprotects an incoming SRTP packet, routed by its synchronization source.
      *
      * @param packet the SRTP packet to unprotect

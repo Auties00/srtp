@@ -48,6 +48,27 @@ public final class CtrCipher {
         doFinal(buffer, offset, length, offset);
     }
 
+    /**
+     * Transforms {@code length} bytes of {@code input} starting at {@code inputOffset} into {@code output} at
+     * {@code outputOffset}, in one shot. The two regions must not overlap: the transform then reads and writes them
+     * directly, with neither the JDK's copy of an overlapping input nor this class's scratch copy.
+     *
+     * @param iv           the 16-byte counter-mode initialization vector
+     * @param input        the data to transform
+     * @param inputOffset  the index of the first byte to transform
+     * @param length       the number of bytes to transform
+     * @param output       where the result goes
+     * @param outputOffset the index of the first byte of the result
+     */
+    public void process(byte[] iv, byte[] input, int inputOffset, int length, byte[] output, int outputOffset) {
+        init(iv);
+        try {
+            cipher.doFinal(input, inputOffset, length, output, outputOffset);
+        } catch (GeneralSecurityException e) {
+            throw new SrtpException("AES/CTR transformation failed", e);
+        }
+    }
+
     /** Begins a transformation with the given initialization vector. */
     public void init(byte[] iv) {
         try {

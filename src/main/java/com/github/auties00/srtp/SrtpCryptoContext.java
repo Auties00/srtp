@@ -75,6 +75,75 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         return protectArray(packet);
     }
 
+    /**
+     * Encrypts and authenticates an RTP packet into another packet, leaving the source unchanged: the destination's
+     * live region is replaced by the SRTP packet, which is what {@link #protect(SrtpPacket)} would make of a copy of
+     * the source.
+     *
+     * <p>A sender that keeps its plaintext packets, to serve retransmissions say, protects them this way without
+     * copying them first. With AES-CTR and AES-GCM over arrays the cipher reads the source and writes the destination
+     * directly; any other case copies the source into the destination and protects it there.
+     *
+     * @param source      the RTP packet to protect, not modified
+     * @param destination where the SRTP packet is written; its backing store must hold the source's length plus
+     *                    {@link #protectionOverhead()} bytes from its offset on, and must not overlap the source
+     * @return {@link SrtpErrorStatus#OK} on success, or a failure status that tells the caller to drop it
+     * @throws IllegalArgumentException if the destination's backing store is too small
+     * @since 1.0.1
+     */
+    public SrtpErrorStatus protect(SrtpPacket source, SrtpPacket destination) {
+        if (source == destination) {
+            return protect(source);
+        }
+        var direct = source.hasArray() && destination.hasArray() && source.buffer() != destination.buffer()
+                && (policy.encryption() == SrtpPolicy.Encryption.AES_CTR
+                || policy.encryption() == SrtpPolicy.Encryption.AES_GCM)
+                && !(policy.cryptex() && sendsCryptex(source));
+        if (!direct) {
+            destination.copyFrom(source);
+            return protect(destination);
+        }
+        var input = source.buffer();
+        var inputOffset = source.offset();
+        var length = source.length();
+        var headerLength = RtpUtils.headerLength(input, inputOffset, length);
+        if (headerLength < 0) {
+            return SrtpErrorStatus.INVALID_PACKET;
+        }
+        if (destination.capacity() < length + protectionOverhead()) {
+            throw new IllegalArgumentException("SrtpPacket backing store is too small: protection needs "
+                    + (length + protectionOverhead()) + " byte(s) but only " + destination.capacity()
+                    + " are available");
+        }
+        var sequenceNumber = RtpUtils.sequenceNumber(input, inputOffset);
+        var index = guessIndex(sequenceNumber);
+        var admitted = admitOutbound(index);
+        if (admitted != SrtpErrorStatus.OK) {
+            return admitted;
+        }
+        selectInterval(index);
+
+        var buffer = destination.buffer();
+        var offset = destination.offset();
+        destination.setLength(length);
+        System.arraycopy(input, inputOffset, buffer, offset, headerLength);
+        if (policy.encryption() == SrtpPolicy.Encryption.AES_CTR) {
+            buildCounterModeIv(index);
+            ctrCipher.process(iv, input, inputOffset + headerLength, length - headerLength, buffer,
+                    offset + headerLength);
+        } else {
+            buildGaloisModeIv((int) guessedRollover, sequenceNumber);
+            gcmCipher.initEncrypt(iv);
+            gcmCipher.updateAssociatedData(input, inputOffset, headerLength);
+            gcmCipher.doFinal(input, inputOffset + headerLength, length - headerLength, buffer,
+                    offset + headerLength);
+            destination.growLength(GcmCipher.TAG_LENGTH);
+        }
+        authenticate(destination, sequenceNumber);
+        update(sequenceNumber, index);
+        return SrtpErrorStatus.OK;
+    }
+
     private SrtpErrorStatus protectArray(SrtpPacket packet) {
         if (policy.cryptex() && sendsCryptex(packet)) {
             return protectCryptex(packet);
@@ -117,6 +186,15 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
             }
         }
 
+        authenticate(packet, sequenceNumber);
+        update(sequenceNumber, index);
+        return SrtpErrorStatus.OK;
+    }
+
+    /** Appends the authentication tag of an encrypted packet, when the policy authenticates separately. */
+    private void authenticate(SrtpPacket packet, int sequenceNumber) {
+        var buffer = packet.buffer();
+        var offset = packet.offset();
         if (hmac != null) {
             var authenticatedLength = packet.length();
             writeRollover((int) guessedRollover);
@@ -131,9 +209,6 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
             gcmCipher.doFinal(buffer, offset + authenticatedLength, 0, offset + authenticatedLength);
             packet.growLength(tagLength);
         }
-
-        update(sequenceNumber, index);
-        return SrtpErrorStatus.OK;
     }
 
     /**

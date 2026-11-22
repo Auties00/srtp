@@ -101,6 +101,12 @@ every transform moves the limit to the end of the result, so the buffer can be h
 the context, one bounded copy each way, because the JDK's AES intrinsics work on arrays. Neither path
 allocates per packet beyond what the JDK's own AES-GCM or AES-CTR initialization allocates.
 
+A sender that keeps its plain packets, to answer retransmission requests say, protects them out of place with
+`protectRtp(source, destination)` (or `protect(source, destination)` on a context): the source is left untouched
+and the SRTP packet is written into the destination, which needs `source.length() + protectionOverhead()` bytes
+of room. With AES-CTR and AES-GCM over arrays the cipher reads the source and writes the destination directly, so
+the plain packet is never copied; the result is byte for byte what protecting a copy in place gives.
+
 Per-packet failures (a bad tag, a replayed packet, a malformed packet) are returned as an
 `SrtpErrorStatus`, never thrown, so the receive path never pays for a stack trace when a packet is simply
 dropped. `SrtpException` is reserved for set-up problems such as a key of the wrong length.

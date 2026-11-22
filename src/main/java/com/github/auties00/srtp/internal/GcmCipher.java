@@ -85,6 +85,22 @@ public final class GcmCipher {
     }
 
     /**
+     * Finishes the operation, reading {@code inputLength} bytes of {@code input} at {@code inputOffset} and writing
+     * the result into {@code output} at {@code outputOffset}; the two regions must not overlap.
+     *
+     * @return the number of bytes written, or {@code -1} if a decryption failed authentication
+     */
+    public int doFinal(byte[] input, int inputOffset, int inputLength, byte[] output, int outputOffset) {
+        try {
+            return cipher.doFinal(input, inputOffset, inputLength, output, outputOffset);
+        } catch (AEADBadTagException e) {
+            return -1;
+        } catch (GeneralSecurityException e) {
+            throw new SrtpException("AES/GCM transformation failed", e);
+        }
+    }
+
+    /**
      * Finishes the operation, reading {@code inputLength} bytes at {@code inputOffset} and writing the result
      * at {@code outputOffset} in the same buffer.
      *
