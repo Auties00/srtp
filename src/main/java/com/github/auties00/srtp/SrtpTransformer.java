@@ -24,10 +24,10 @@ import java.util.Comparator;
  * <h2>Untrusted sources</h2>
  *
  * <p>An unprotected packet from a source not seen before creates a context only once it authenticates, so packets
- * forged with arbitrary sources cannot grow the tables. When the key-derivation rate is zero, the case for every
- * SDES and DTLS-SRTP session, such a packet is authenticated by one spare context the transformer rebinds to each
- * new source, so a forged packet with a fresh source costs no more than one with a known source; the spare joins
- * the table when its packet authenticates. With a non-zero rate every such packet builds a context of its own.
+ * forged with arbitrary sources cannot grow the tables. Such a packet is authenticated by one spare context the
+ * transformer rebinds to each new source, keeping the session keys it derived, so a forged packet with a fresh
+ * source costs no more than one with a known source, whatever the key-derivation rate; the spare joins the table
+ * when its packet authenticates.
  *
  * <p>A peer that holds the keys can still authenticate a packet for every source it invents. A transformer built
  * with {@link #SrtpTransformer(SrtpContextFactory, int)} bounds the contexts it creates for unprotected packets:
@@ -160,7 +160,7 @@ public final class SrtpTransformer implements AutoCloseable {
                 context = rtpContexts.get(ssrc);
                 if (context == null) {
                     var candidate = spareRtp;
-                    if (candidate == null || factory.keyDerivationRate() != 0) {
+                    if (candidate == null) {
                         candidate = factory.newRtpContext(ssrc);
                     } else {
                         candidate.rebind(ssrc);
@@ -217,7 +217,7 @@ public final class SrtpTransformer implements AutoCloseable {
                 context = rtcpContexts.get(ssrc);
                 if (context == null) {
                     var candidate = spareRtcp;
-                    if (candidate == null || factory.keyDerivationRate() != 0) {
+                    if (candidate == null) {
                         candidate = factory.newRtcpContext(ssrc);
                     } else {
                         candidate.rebind(ssrc);

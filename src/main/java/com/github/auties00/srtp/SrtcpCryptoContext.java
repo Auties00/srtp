@@ -182,7 +182,7 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
                 return replay;
             }
         }
-        selectInterval(index);
+        selectInboundInterval(index);
         if (hmac != null) {
             var authenticatedLength = length - tagLength;
             hmac.computeTag(buffer, offset, authenticatedLength, null, computedTag, 0);
@@ -229,7 +229,7 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
                 return replay;
             }
         }
-        selectInterval(index);
+        selectInboundInterval(index);
         var bodyLength = length - SrtcpUtils.HEADER_LENGTH - tagLength - 4;
         buildGaloisModeIv(index);
         gcmCipher.initDecrypt(iv);
@@ -293,6 +293,7 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
     }
 
     private void updateReplay(int index) {
+        commitInterval();
         if (!indexInitialized) {
             indexInitialized = true;
             highestIndex = index;

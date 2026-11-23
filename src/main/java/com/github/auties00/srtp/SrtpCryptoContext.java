@@ -248,7 +248,7 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         if (admitted != SrtpErrorStatus.OK) {
             return admitted;
         }
-        selectInterval(index);
+        selectInboundInterval(index);
 
         if (policy.encryption() == SrtpPolicy.Encryption.AES_GCM) {
             var dataLength = length - headerLength;
@@ -369,11 +369,13 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
     }
 
     /**
-     * Records a packet that was protected or authenticated. Only an index above the highest one seen moves the
-     * rollover counter and the highest sequence number, so a late packet from before a wrap cannot pull them back;
-     * and the first packet fixes them only once it is authentic, so a forged first packet cannot skew them.
+     * Records a packet that was protected or authenticated, committing the key-derivation interval of its keys.
+     * Only an index above the highest one seen moves the rollover counter and the highest sequence number, so a late
+     * packet from before a wrap cannot pull them back; and the first packet fixes them only once it is authentic, so
+     * a forged first packet cannot skew them.
      */
     private void update(int sequenceNumber, long guessedIndex) {
+        commitInterval();
         if (!initialized) {
             initialized = true;
             rollover = guessedRollover;
@@ -563,7 +565,7 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         if (admitted != SrtpErrorStatus.OK) {
             return admitted;
         }
-        selectInterval(index);
+        selectInboundInterval(index);
 
         var region1Offset = offset + RtpUtils.FIXED_HEADER_LENGTH;
         var region1Length = csrcLength;

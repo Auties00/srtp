@@ -14,8 +14,16 @@ import com.github.auties00.srtp.internal.SessionKeys;
  *
  * <p>When the key-derivation rate is zero, the case for every standard SDES and DTLS-SRTP session, the keys
  * are derived once and the engines are built once. A non-zero rate makes the keys change over time: as the
- * packet index crosses a {@code rate}-packet boundary the engines are transparently rebuilt from freshly
- * derived keys (RFC 3711 section 4.3.1).
+ * packet index crosses a {@code rate}-packet boundary the engines of the new interval are derived and used
+ * (RFC 3711 section 4.3.1).
+ *
+ * <p>An incoming packet names its index before it is authenticated, so with a non-zero rate the context keeps the
+ * engines of the interval of the last packet it authenticated or protected, the committed interval, and those of a
+ * few other intervals it derived for incoming packets. A packet in another interval is checked with that interval's
+ * engines, derived once and cached, and moves the committed interval only once it authenticates: a forged packet
+ * neither disturbs the engines of the genuine stream nor makes a cached interval derive again. The intervals next to
+ * the committed one, the ones a genuine stream crosses into or reorders back from, stay cached while the others are
+ * evicted least recently used first.
  *
  * <p>A context is bound to a single stream and is not thread-safe.
  */
@@ -31,9 +39,22 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
     final int tagLength;
     final long keyDerivationRate;
 
+    /** The number of other key-derivation intervals whose engines a context with a non-zero rate keeps. */
+    static final int CACHED_INTERVALS = 4;
+
     private final byte[] masterKey;
     private final byte[] masterSalt;
-    private long currentInterval;
+
+    /** The engines of the interval of the last packet authenticated or protected. */
+    private IntervalEngines committed;
+    /** The engines the transforms use: the committed ones, or those of a cached interval being tried. */
+    private IntervalEngines active;
+    /** The engines of other intervals, {@code null} entries unused; {@code null} when the rate is zero. */
+    private final IntervalEngines[] cached;
+    /** Stamps the cached engines at each use, so that the least recently used can be evicted. */
+    private long useClock;
+    /** The number of session-key derivations made after construction; for tests only. */
+    int derivations;
 
     /** The session salt, copied so that closing the factory that derived it cannot change it under the context. */
     byte[] salt;
@@ -67,49 +88,153 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
         this.policy = policy;
         this.tagLength = policy.authenticationTagLength();
         this.keyDerivationRate = keyDerivationRate;
-        this.currentInterval = 0;
         // the master material is retained only when it is needed to re-derive keys over time
         this.masterKey = keyDerivationRate == 0 ? null : masterKey.clone();
         this.masterSalt = keyDerivationRate == 0 ? null : masterSalt.clone();
-        buildEngines(initialKeys);
+        this.cached = keyDerivationRate == 0 ? null : new IntervalEngines[CACHED_INTERVALS];
+        this.committed = buildEngines(0, initialKeys);
+        activate(committed);
     }
 
-    private void buildEngines(SessionKeys sessionKeys) {
-        if (hmac != null) {
-            hmac.destroy();
+    /** The salt, ciphers and authenticator built from the session keys of one key-derivation interval. */
+    private static final class IntervalEngines {
+        final long interval;
+        final byte[] salt;
+        final CtrCipher ctrCipher;
+        final GcmCipher gcmCipher;
+        final F8Cipher f8Cipher;
+        final HmacAuthenticator hmac;
+        /** The value of the owning context's use clock at the last use, for least-recently-used eviction. */
+        long lastUse;
+
+        IntervalEngines(long interval, byte[] salt, CtrCipher ctrCipher, GcmCipher gcmCipher, F8Cipher f8Cipher,
+                        HmacAuthenticator hmac) {
+            this.interval = interval;
+            this.salt = salt;
+            this.ctrCipher = ctrCipher;
+            this.gcmCipher = gcmCipher;
+            this.f8Cipher = f8Cipher;
+            this.hmac = hmac;
         }
-        this.salt = sessionKeys.salt().clone();
-        this.ctrCipher = policy.encryption() == SrtpPolicy.Encryption.AES_CTR
-                ? new CtrCipher(sessionKeys.encryptionKey()) : null;
-        this.gcmCipher = policy.encryption() == SrtpPolicy.Encryption.AES_GCM
-                || policy.authentication() == SrtpPolicy.Authentication.AES_GCM
-                ? new GcmCipher(sessionKeys.encryptionKey()) : null;
-        this.f8Cipher = policy.encryption() == SrtpPolicy.Encryption.AES_F8
-                ? new F8Cipher(sessionKeys.encryptionKey(), sessionKeys.salt()) : null;
-        this.hmac = policy.authentication() == SrtpPolicy.Authentication.HMAC_SHA1
-                ? new HmacAuthenticator(sessionKeys.authenticationKey(), tagLength) : null;
+
+        /** Wipes the authenticator's keyed state. */
+        void destroy() {
+            if (hmac != null) {
+                hmac.destroy();
+            }
+        }
+    }
+
+    private IntervalEngines buildEngines(long interval, SessionKeys sessionKeys) {
+        return new IntervalEngines(
+                interval,
+                sessionKeys.salt().clone(),
+                policy.encryption() == SrtpPolicy.Encryption.AES_CTR
+                        ? new CtrCipher(sessionKeys.encryptionKey()) : null,
+                policy.encryption() == SrtpPolicy.Encryption.AES_GCM
+                        || policy.authentication() == SrtpPolicy.Authentication.AES_GCM
+                        ? new GcmCipher(sessionKeys.encryptionKey()) : null,
+                policy.encryption() == SrtpPolicy.Encryption.AES_F8
+                        ? new F8Cipher(sessionKeys.encryptionKey(), sessionKeys.salt()) : null,
+                policy.authentication() == SrtpPolicy.Authentication.HMAC_SHA1
+                        ? new HmacAuthenticator(sessionKeys.authenticationKey(), tagLength) : null);
+    }
+
+    /** Makes the transforms use the given engines. */
+    private void activate(IntervalEngines engines) {
+        active = engines;
+        salt = engines.salt;
+        ctrCipher = engines.ctrCipher;
+        gcmCipher = engines.gcmCipher;
+        f8Cipher = engines.f8Cipher;
+        hmac = engines.hmac;
     }
 
     /**
-     * Re-derives the session keys and rebuilds the engines when a non-zero key-derivation rate carries the
-     * packet {@code index} into a new derivation interval. A no-op when the rate is zero.
+     * Selects the engines of the interval of an outgoing packet's {@code index} and commits that interval, since
+     * the index of a packet this context protects needs no authentication. A no-op when the rate is zero.
      */
     final void selectInterval(long index) {
         if (keyDerivationRate == 0) {
             return;
         }
-        var interval = Long.divideUnsigned(index, keyDerivationRate);
-        if (interval == currentInterval) {
+        activate(engines(Long.divideUnsigned(index, keyDerivationRate)));
+        commitInterval();
+    }
+
+    /**
+     * Selects the engines of the interval of an incoming packet's {@code index}, read from the packet before it is
+     * authenticated, without committing it: the committed interval moves only through {@link #commitInterval()},
+     * once the packet authenticates. A no-op when the rate is zero.
+     */
+    final void selectInboundInterval(long index) {
+        if (keyDerivationRate == 0) {
             return;
         }
-        currentInterval = interval;
-        buildEngines(deriveSessionKeys(masterKey, masterSalt, policy, interval));
+        activate(engines(Long.divideUnsigned(index, keyDerivationRate)));
+    }
+
+    /**
+     * Commits the interval of the engines in use, once the packet transformed with them was protected or
+     * authenticated; the previously committed engines stay cached. A no-op when the rate is zero.
+     */
+    final void commitInterval() {
+        if (keyDerivationRate == 0 || active == committed) {
+            return;
+        }
+        for (var slot = 0; slot < cached.length; slot++) {
+            if (cached[slot] == active) {
+                committed.lastUse = ++useClock;
+                cached[slot] = committed;
+                break;
+            }
+        }
+        committed = active;
+    }
+
+    /**
+     * {@return the engines of {@code interval}}: the committed ones, cached ones, or ones derived now into an unused
+     * slot or else the slot of the least recently used interval that is not next to the committed one
+     */
+    private IntervalEngines engines(long interval) {
+        if (interval == committed.interval) {
+            return committed;
+        }
+        for (var engines : cached) {
+            if (engines != null && engines.interval == interval) {
+                engines.lastUse = ++useClock;
+                return engines;
+            }
+        }
+        var victim = -1;
+        for (var slot = 0; slot < cached.length; slot++) {
+            var candidate = cached[slot];
+            if (candidate == null) {
+                victim = slot;
+                break;
+            }
+            var adjacent = candidate.interval == committed.interval - 1
+                    || candidate.interval == committed.interval + 1;
+            if (!adjacent && (victim < 0 || candidate.lastUse < cached[victim].lastUse)) {
+                victim = slot;
+            }
+        }
+        // at most two cached intervals are next to the committed one, so with four slots a victim always exists
+        if (cached[victim] != null) {
+            cached[victim].destroy();
+        }
+        derivations++;
+        var engines = buildEngines(interval, deriveSessionKeys(masterKey, masterSalt, policy, interval));
+        engines.lastUse = ++useClock;
+        cached[victim] = engines;
+        return engines;
     }
 
     /**
      * Binds the context to another source, with the per-source state of a new context: no packet seen, an empty
-     * replay window, rollover counter or index zero. The keys and engines are kept, which is only valid when the
-     * key-derivation rate is zero, so that they do not depend on the packet index.
+     * replay window, rollover counter or index zero. The keys and engines are kept, since the session keys of an
+     * interval do not depend on the source (RFC 3711 section 4.3.1); with a non-zero rate the committed interval
+     * moves with the first packet of the new source that authenticates.
      */
     final void rebind(long ssrc) {
         this.ssrc = ssrc;

@@ -30,6 +30,8 @@ public final class SrtpContextFactory implements AutoCloseable {
     private final byte[] masterSalt;
     private final long keyDerivationRate;
     private volatile boolean closed;
+    /** The number of contexts created, counted without synchronization; for tests only. */
+    int contextsCreated;
 
     /**
      * Creates a factory for a standard crypto suite, using the same suite for RTP and RTCP.
@@ -100,6 +102,7 @@ public final class SrtpContextFactory implements AutoCloseable {
      */
     public SrtpCryptoContext newRtpContext(long ssrc, int rollover) {
         ensureOpen();
+        contextsCreated++;
         return new SrtpCryptoContext(ssrc, rollover, srtpPolicy, rtpKeys, masterKey, masterSalt,
                 keyDerivationRate);
     }
@@ -122,13 +125,9 @@ public final class SrtpContextFactory implements AutoCloseable {
      */
     public SrtcpCryptoContext newRtcpContext(long ssrc) {
         ensureOpen();
+        contextsCreated++;
         return new SrtcpCryptoContext(ssrc, srtcpPolicy, rtcpKeys, masterKey, masterSalt,
                 keyDerivationRate);
-    }
-
-    /** {@return the key-derivation rate, {@code 0} when the session keys are derived once} */
-    long keyDerivationRate() {
-        return keyDerivationRate;
     }
 
     /** {@return the policy enforced for RTP} */
