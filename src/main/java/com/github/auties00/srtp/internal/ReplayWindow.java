@@ -88,4 +88,40 @@ public final class ReplayWindow {
         }
         mark(index);
     }
+
+    /**
+     * {@return the record of the 64 indices up to and including {@code highest}, bit {@code k} set when the index
+     * {@code highest - k} was accepted}
+     *
+     * @param highest the highest index accepted so far
+     */
+    public long recent(long highest) {
+        var bits = 0L;
+        var tracked = Math.min(Long.SIZE, size);
+        for (var k = 0; k < tracked; k++) {
+            if (contains(highest - k)) {
+                bits |= 1L << k;
+            }
+        }
+        return bits;
+    }
+
+    /**
+     * Restores a window from what {@link #recent(long)} returned for the same highest index. The indices more than
+     * 64 below {@code highest} are no longer known, so they are recorded as accepted: a packet that old is refused as
+     * a replay rather than risk accepting one twice.
+     *
+     * @param highest the highest index accepted
+     * @param recent  the record of the 64 indices up to and including {@code highest}
+     */
+    public void resume(long highest, long recent) {
+        Arrays.fill(words, -1L);
+        var tracked = Math.min(Long.SIZE, size);
+        for (var k = 0; k < tracked; k++) {
+            if ((recent & (1L << k)) == 0) {
+                var position = (highest - k) & mask;
+                words[(int) (position >>> 6)] &= ~(1L << position);
+            }
+        }
+    }
 }

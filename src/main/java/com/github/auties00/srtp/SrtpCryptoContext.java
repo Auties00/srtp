@@ -60,7 +60,7 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
 
     @Override
     long retiredWindow() {
-        return replayWindow;
+        return replayWindow.recent(localIndex());
     }
 
     @Override
@@ -68,7 +68,7 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         rollover = index >>> 16;
         highestSequence = (int) (index & 0xFFFF);
         initialized = true;
-        replayWindow = window;
+        replayWindow.resume(index, window);
     }
 
     @Override

@@ -247,12 +247,16 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
      */
     abstract long retiredIndex();
 
-    /** {@return the replay window below {@link #retiredIndex()}, bit {@code n} set when the index {@code n} below it was seen} */
+    /**
+     * {@return the 64 most recent indices of the replay window, bit {@code n} set when the index {@code n} below
+     * {@link #retiredIndex()} was seen}
+     */
     abstract long retiredWindow();
 
     /**
      * Resumes the per-source state a context of this source had when it was evicted, as {@link #retiredIndex()} and
-     * {@link #retiredWindow()} returned it, so the source continues as if it had never been evicted; called after
+     * {@link #retiredWindow()} returned it, so the source keeps its rollover counter and refuses the indices it already
+     * saw; an index more than 64 below the highest one, which a window wider than 64 kept, is refused as a replay. Called after
      * {@link #rebind(long)}.
      */
     abstract void resumeStream(long index, long window);

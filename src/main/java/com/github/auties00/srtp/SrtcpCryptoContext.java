@@ -52,14 +52,14 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
 
     @Override
     long retiredWindow() {
-        return replayWindow;
+        return replayWindow.recent(highestIndex);
     }
 
     @Override
     void resumeStream(long index, long window) {
         indexInitialized = true;
         highestIndex = (int) index;
-        replayWindow = window;
+        replayWindow.resume(index, window);
     }
 
     @Override
