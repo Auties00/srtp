@@ -54,6 +54,24 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
     }
 
     @Override
+    long retiredIndex() {
+        return initialized ? localIndex() : -1;
+    }
+
+    @Override
+    long retiredWindow() {
+        return replayWindow;
+    }
+
+    @Override
+    void resumeStream(long index, long window) {
+        rollover = index >>> 16;
+        highestSequence = (int) (index & 0xFFFF);
+        initialized = true;
+        replayWindow = window;
+    }
+
+    @Override
     public int protectionOverhead() {
         // cryptex may also insert a four-byte empty extension when CSRCs are present without one
         return policy.cryptex() ? tagLength + 4 : tagLength;

@@ -29,7 +29,9 @@ public enum SrtpErrorStatus {
 
     /**
      * The keys are exhausted: protecting the packet would reuse a packet index, because the 48-bit SRTP index or
-     * the 31-bit SRTCP index has reached its last value. The session must be re-keyed (RFC 3711 section 9.2).
+     * the 31-bit SRTCP index has reached its last value; or, for an incoming packet from a source a bounded
+     * {@link SrtpTransformer} has never seen, admitting it would forget the replay state of a source it evicted. The
+     * session must be re-keyed (RFC 3711 section 9.2).
      *
      * @since 1.0.1
      */

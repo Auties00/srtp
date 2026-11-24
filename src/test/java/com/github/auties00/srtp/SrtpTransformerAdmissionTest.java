@@ -106,14 +106,22 @@ class SrtpTransformerAdmissionTest {
     }
 
     @Test
-    @DisplayName("a bounded transformer keeps at most its bound of sources while a peer churns them, and keeps the active ones")
+    @DisplayName("a bounded transformer keeps at most its bound of sources while a peer churns them, keeps the active ones, and refuses new ones once it can keep no more replay state")
     void boundedChurn() {
         var bound = 64;
         try (var sender = transformer(SUITE, Integer.MAX_VALUE); var receiver = transformer(SUITE, bound)) {
             var active = 0xA0A0L;
             var activeSequence = 0;
+            var admitted = 0;
             for (var ssrc = 1L; ssrc <= 20_000; ssrc++) {
-                assertEquals(SrtpErrorStatus.OK, receiver.unprotectRtp(new SrtpPacket(protect(sender, ssrc, 1, SUITE))));
+                var status = receiver.unprotectRtp(new SrtpPacket(protect(sender, ssrc, 1, SUITE)));
+                // once it keeps the replay state of as many evicted sources as it can, new sources are refused
+                if (admitted < bound * (SrtpTransformer.RETIRED_PER_SOURCE + 1) - 1) {
+                    assertEquals(SrtpErrorStatus.OK, status);
+                    admitted++;
+                } else {
+                    assertEquals(SrtpErrorStatus.KEY_EXPIRED, status);
+                }
                 if (ssrc % 4 == 0) {
                     assertEquals(SrtpErrorStatus.OK,
                             receiver.unprotectRtp(new SrtpPacket(protect(sender, active, ++activeSequence, SUITE))));

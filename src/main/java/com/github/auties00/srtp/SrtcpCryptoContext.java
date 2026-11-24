@@ -46,6 +46,23 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
     }
 
     @Override
+    long retiredIndex() {
+        return indexInitialized ? highestIndex : -1;
+    }
+
+    @Override
+    long retiredWindow() {
+        return replayWindow;
+    }
+
+    @Override
+    void resumeStream(long index, long window) {
+        indexInitialized = true;
+        highestIndex = (int) index;
+        replayWindow = window;
+    }
+
+    @Override
     public int protectionOverhead() {
         return tagLength + SrtcpUtils.INDEX_LENGTH;
     }
