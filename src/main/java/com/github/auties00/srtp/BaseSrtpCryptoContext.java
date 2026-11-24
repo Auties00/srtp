@@ -244,6 +244,22 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
     /** Forgets the per-source state, as if no packet had been transformed. */
     abstract void resetStream();
 
+    /**
+     * {@return the highest index this context authenticated or protected, the 48-bit SRTP index or the 31-bit
+     * SRTCP index, or -1 before the first packet}
+     */
+    abstract long retiredIndex();
+
+    /** {@return the replay window below {@link #retiredIndex()}, bit {@code n} set when the index {@code n} below it was seen} */
+    abstract long retiredWindow();
+
+    /**
+     * Resumes the per-source state a context of this source had when it was evicted, as {@link #retiredIndex()} and
+     * {@link #retiredWindow()} returned it, so the source continues as if it had never been evicted; called after
+     * {@link #rebind(long)}.
+     */
+    abstract void resumeStream(long index, long window);
+
     /** Derives the session keys for the given interval, using the RTP or RTCP labels as appropriate. */
     abstract SessionKeys deriveSessionKeys(byte[] masterKey, byte[] masterSalt, SrtpPolicy policy,
                                            long interval);
