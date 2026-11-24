@@ -107,6 +107,11 @@ and the SRTP packet is written into the destination, which needs `source.length(
 of room. With AES-CTR and AES-GCM over arrays the cipher reads the source and writes the destination directly, so
 the plain packet is never copied; the result is byte for byte what protecting a copy in place gives.
 
+A receiver rejects a packet it has already accepted, or one too far behind the newest it has accepted, through a
+replay window of 64 packets per stream. A receiver that expects retransmissions under their original index (a NACK
+answered without RTX resends the same packet) widens it, up to 32768 packets, with
+`policy.withReplayWindowSize(1024)`, so that a resend arriving a round trip after the loss still falls inside it.
+
 Per-packet failures (a bad tag, a replayed packet, a malformed packet) are returned as an
 `SrtpErrorStatus`, never thrown, so the receive path never pays for a stack trace when a packet is simply
 dropped. `SrtpException` is reserved for set-up problems such as a key of the wrong length.

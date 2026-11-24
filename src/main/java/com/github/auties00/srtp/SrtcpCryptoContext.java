@@ -2,6 +2,7 @@ package com.github.auties00.srtp;
 
 import com.github.auties00.srtp.internal.ConstantTime;
 import com.github.auties00.srtp.internal.GcmCipher;
+import com.github.auties00.srtp.internal.ReplayWindow;
 import com.github.auties00.srtp.internal.RtpUtils;
 import com.github.auties00.srtp.internal.SessionKeys;
 import com.github.auties00.srtp.internal.SrtcpUtils;
@@ -12,21 +13,23 @@ import com.github.auties00.srtp.internal.SrtpKeyDerivation;
  *
  * <p>Unlike RTP, SRTCP carries its own explicit 31-bit index and an encryption flag in a trailing word, so
  * there is no rollover counter to reconstruct. A sender increments the index for every packet; a receiver
- * reads it from the wire and guards against replays with a sliding {@value #REPLAY_WINDOW_SIZE}-packet
- * window. It is obtained from a {@link SrtpContextFactory} and driven by one thread at a time.
+ * reads it from the wire and guards against replays with a sliding window of
+ * {@link SrtpPolicy#replayWindowSize()} packets. It is obtained from a {@link SrtpContextFactory} and driven by one thread at a time.
  */
 public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
     private int sentIndex;
 
     private boolean indexInitialized;
     private int highestIndex;
-    private long replayWindow;
+    /** The indices accepted near the highest one, sized by the policy. */
+    private final ReplayWindow replayWindow;
 
     private final byte[] indexBuffer = new byte[4];
 
     SrtcpCryptoContext(long ssrc, SrtpPolicy policy, SessionKeys keys,
                        byte[] masterKey, byte[] masterSalt, long keyDerivationRate) {
         super(ssrc, policy, keys, masterKey, masterSalt, keyDerivationRate);
+        this.replayWindow = new ReplayWindow(policy.replayWindowSize());
     }
 
     @Override
@@ -39,7 +42,7 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
         sentIndex = 0;
         indexInitialized = false;
         highestIndex = 0;
-        replayWindow = 0;
+        replayWindow.clear();
     }
 
     @Override
@@ -283,10 +286,10 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
         if (delta > 0) {
             return SrtpErrorStatus.OK;
         }
-        if (-delta >= REPLAY_WINDOW_SIZE) {
+        if (-delta >= replayWindow.size()) {
             return SrtpErrorStatus.REPLAY_OLD;
         }
-        if (((replayWindow >>> -delta) & 1L) != 0) {
+        if (replayWindow.contains(index)) {
             return SrtpErrorStatus.REPLAY_FAIL;
         }
         return SrtpErrorStatus.OK;
@@ -297,15 +300,16 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
         if (!indexInitialized) {
             indexInitialized = true;
             highestIndex = index;
-            replayWindow = 1L;
+            replayWindow.clear();
+            replayWindow.mark(index);
             return;
         }
         var delta = (long) index - highestIndex;
         if (delta > 0) {
-            replayWindow = delta < REPLAY_WINDOW_SIZE ? (replayWindow << delta) | 1L : 1L;
+            replayWindow.advance(highestIndex, index);
             highestIndex = index;
-        } else if (-delta < REPLAY_WINDOW_SIZE) {
-            replayWindow |= 1L << -delta;
+        } else if (-delta < replayWindow.size()) {
+            replayWindow.mark(index);
         }
     }
 

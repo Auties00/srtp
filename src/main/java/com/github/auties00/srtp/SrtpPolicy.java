@@ -21,6 +21,11 @@ import java.util.Objects;
  * @param receiveReplayProtection  whether inbound packets are checked against the replay window
  * @param cryptex                  whether RTP header extensions and CSRCs are encrypted (RFC 9335);
  *                                 applies to RTP only and requires AES-CTR or AES-GCM encryption
+ * @param replayWindowSize         the number of packets, the newest included, the replay window tracks per stream,
+ *                                 from {@value #MIN_REPLAY_WINDOW_SIZE} to {@value #MAX_REPLAY_WINDOW_SIZE}: a packet
+ *                                 this many or more indices behind the newest one is rejected as too old, so a
+ *                                 receiver that expects retransmissions under their original index (a NACK answered
+ *                                 without RTX) sizes it to cover how far back the sender resends
  */
 public record SrtpPolicy(
         Encryption encryption,
@@ -31,8 +36,18 @@ public record SrtpPolicy(
         int saltLength,
         boolean sendReplayProtection,
         boolean receiveReplayProtection,
-        boolean cryptex
+        boolean cryptex,
+        int replayWindowSize
 ) {
+    /** The smallest replay window, and the one a policy has unless asked otherwise (RFC 3711 section 3.3.2). */
+    public static final int MIN_REPLAY_WINDOW_SIZE = 64;
+
+    /**
+     * The largest replay window: half the sequence-number space, beyond which a receiver could no longer tell an old
+     * packet from one after a rollover (RFC 3711 section 3.3.1).
+     */
+    public static final int MAX_REPLAY_WINDOW_SIZE = 1 << 15;
+
     /** The confidentiality transform applied to the payload. */
     public enum Encryption {
         /** No encryption; the payload is left in the clear. */
@@ -60,7 +75,7 @@ public record SrtpPolicy(
         AES_GCM
     }
 
-    /** Validates that the algorithms are present and the lengths are non-negative. */
+    /** Validates that the algorithms are present, the lengths are non-negative and the replay window is in range. */
     public SrtpPolicy {
         Objects.requireNonNull(encryption, "encryption");
         Objects.requireNonNull(authentication, "authentication");
@@ -77,10 +92,41 @@ public record SrtpPolicy(
         if (cryptex && encryption != Encryption.AES_CTR && encryption != Encryption.AES_GCM) {
             throw new IllegalArgumentException("cryptex requires AES_CTR or AES_GCM encryption");
         }
+        if (replayWindowSize < MIN_REPLAY_WINDOW_SIZE || replayWindowSize > MAX_REPLAY_WINDOW_SIZE) {
+            throw new IllegalArgumentException("replay window size must be between " + MIN_REPLAY_WINDOW_SIZE
+                    + " and " + MAX_REPLAY_WINDOW_SIZE + ": " + replayWindowSize);
+        }
     }
 
     /**
-     * Creates a policy with replay protection enabled in both directions, the recommended default.
+     * Creates a policy with the smallest replay window, {@value #MIN_REPLAY_WINDOW_SIZE} packets.
+     *
+     * @param encryption              the encryption transform
+     * @param encryptionKeyLength     the length of the session encryption key, in bytes
+     * @param authentication          the message-authentication transform
+     * @param authenticationKeyLength the length of the session authentication key, in bytes
+     * @param authenticationTagLength the length of the authentication tag, in bytes
+     * @param saltLength              the length of the session salt, in bytes
+     * @param sendReplayProtection    whether outbound indices are checked for consistency
+     * @param receiveReplayProtection whether inbound packets are checked against the replay window
+     * @param cryptex                 whether RTP header extensions and CSRCs are encrypted (RFC 9335)
+     */
+    public SrtpPolicy(Encryption encryption,
+                      int encryptionKeyLength,
+                      Authentication authentication,
+                      int authenticationKeyLength,
+                      int authenticationTagLength,
+                      int saltLength,
+                      boolean sendReplayProtection,
+                      boolean receiveReplayProtection,
+                      boolean cryptex) {
+        this(encryption, encryptionKeyLength, authentication, authenticationKeyLength, authenticationTagLength,
+                saltLength, sendReplayProtection, receiveReplayProtection, cryptex, MIN_REPLAY_WINDOW_SIZE);
+    }
+
+    /**
+     * Creates a policy with replay protection enabled in both directions, the recommended default, over a window of
+     * {@value #MIN_REPLAY_WINDOW_SIZE} packets.
      *
      * @param encryption              the encryption transform
      * @param encryptionKeyLength     the length of the session encryption key, in bytes
@@ -96,7 +142,7 @@ public record SrtpPolicy(
                       int authenticationTagLength,
                       int saltLength) {
         this(encryption, encryptionKeyLength, authentication, authenticationKeyLength,
-                authenticationTagLength, saltLength, true, true, false);
+                authenticationTagLength, saltLength, true, true, false, MIN_REPLAY_WINDOW_SIZE);
     }
 
     /**
@@ -107,7 +153,7 @@ public record SrtpPolicy(
      */
     public SrtpPolicy withReplayProtection(boolean send, boolean receive) {
         return new SrtpPolicy(encryption, encryptionKeyLength, authentication, authenticationKeyLength,
-                authenticationTagLength, saltLength, send, receive, cryptex);
+                authenticationTagLength, saltLength, send, receive, cryptex, replayWindowSize);
     }
 
     /**
@@ -117,7 +163,22 @@ public record SrtpPolicy(
      */
     public SrtpPolicy withCryptex(boolean cryptex) {
         return new SrtpPolicy(encryption, encryptionKeyLength, authentication, authenticationKeyLength,
-                authenticationTagLength, saltLength, sendReplayProtection, receiveReplayProtection, cryptex);
+                authenticationTagLength, saltLength, sendReplayProtection, receiveReplayProtection, cryptex,
+                replayWindowSize);
+    }
+
+    /**
+     * {@return a copy of this policy whose replay window tracks the given number of packets}
+     *
+     * @param replayWindowSize the number of packets, from {@value #MIN_REPLAY_WINDOW_SIZE} to
+     *                         {@value #MAX_REPLAY_WINDOW_SIZE}
+     * @throws IllegalArgumentException if the size is out of range
+     * @since 1.0.1
+     */
+    public SrtpPolicy withReplayWindowSize(int replayWindowSize) {
+        return new SrtpPolicy(encryption, encryptionKeyLength, authentication, authenticationKeyLength,
+                authenticationTagLength, saltLength, sendReplayProtection, receiveReplayProtection, cryptex,
+                replayWindowSize);
     }
 
     /** {@return whether this policy uses an authenticated-encryption transform (AES-GCM)} */

@@ -2,6 +2,7 @@ package com.github.auties00.srtp;
 
 import com.github.auties00.srtp.internal.ConstantTime;
 import com.github.auties00.srtp.internal.GcmCipher;
+import com.github.auties00.srtp.internal.ReplayWindow;
 import com.github.auties00.srtp.internal.RtpUtils;
 import com.github.auties00.srtp.internal.SessionKeys;
 import com.github.auties00.srtp.internal.SrtpKeyDerivation;
@@ -10,8 +11,8 @@ import com.github.auties00.srtp.internal.SrtpKeyDerivation;
  * Protects and unprotects the RTP packets of a single synchronization source (RFC 3711, RFC 7714).
  *
  * <p>A context tracks the 48-bit packet index, reconstructing the rollover counter from the 16-bit sequence
- * number on the wire, and guards a receiver against replays with a sliding {@value #REPLAY_WINDOW_SIZE}-packet
- * window. It is obtained from a {@link SrtpContextFactory} and driven by one thread at a time.
+ * number on the wire, and guards a receiver against replays with a sliding window of
+ * {@link SrtpPolicy#replayWindowSize()} packets. It is obtained from a {@link SrtpContextFactory} and driven by one thread at a time.
  */
 public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
     private static final int SEQUENCE_MIDPOINT = 1 << 15;
@@ -25,7 +26,8 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
     private boolean initialized;
     /** The rollover counter estimated for the packet being transformed; may be -1 or 2^32, out of range. */
     private long guessedRollover;
-    private long replayWindow;
+    /** The indices accepted near the highest one, sized by the policy. */
+    private final ReplayWindow replayWindow;
 
     private final byte[] rolloverBuffer = new byte[4];
     private byte[] cryptexScratch = new byte[0];
@@ -34,6 +36,7 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
                       byte[] masterKey, byte[] masterSalt, long keyDerivationRate) {
         super(ssrc, policy, keys, masterKey, masterSalt, keyDerivationRate);
         this.rollover = Integer.toUnsignedLong(rollover);
+        this.replayWindow = new ReplayWindow(policy.replayWindowSize());
     }
 
     @Override
@@ -47,7 +50,7 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         highestSequence = 0;
         initialized = false;
         guessedRollover = 0;
-        replayWindow = 0;
+        replayWindow.clear();
     }
 
     @Override
@@ -359,10 +362,10 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         if (delta > 0) {
             return SrtpErrorStatus.OK;
         }
-        if (-delta >= REPLAY_WINDOW_SIZE) {
+        if (-delta >= replayWindow.size()) {
             return SrtpErrorStatus.REPLAY_OLD;
         }
-        if (((replayWindow >>> -delta) & 1L) != 0) {
+        if (replayWindow.contains(guessedIndex)) {
             return SrtpErrorStatus.REPLAY_FAIL;
         }
         return SrtpErrorStatus.OK;
@@ -380,16 +383,18 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
             initialized = true;
             rollover = guessedRollover;
             highestSequence = sequenceNumber;
-            replayWindow = 1L;
+            replayWindow.clear();
+            replayWindow.mark(guessedIndex);
             return;
         }
-        var delta = guessedIndex - localIndex();
+        var highest = localIndex();
+        var delta = guessedIndex - highest;
         if (delta > 0) {
-            replayWindow = delta < REPLAY_WINDOW_SIZE ? (replayWindow << delta) | 1L : 1L;
+            replayWindow.advance(highest, guessedIndex);
             rollover = guessedRollover;
             highestSequence = sequenceNumber;
-        } else if (-delta < REPLAY_WINDOW_SIZE) {
-            replayWindow |= 1L << -delta;
+        } else if (-delta < replayWindow.size()) {
+            replayWindow.mark(guessedIndex);
         }
     }
 

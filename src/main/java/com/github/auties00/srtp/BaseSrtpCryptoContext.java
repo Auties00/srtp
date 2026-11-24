@@ -28,9 +28,6 @@ import com.github.auties00.srtp.internal.SessionKeys;
  * <p>A context is bound to a single stream and is not thread-safe.
  */
 abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryptoContext {
-    /** The number of packets tracked by the replay window. */
-    static final int REPLAY_WINDOW_SIZE = 64;
-
     private static final int MIN_STAGING = 2048;
 
     /** The source; changed only by {@link #rebind(long)}, before the context is shared. */
