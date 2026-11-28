@@ -40,7 +40,9 @@ import java.util.function.LongFunction;
  * <p>Eviction keeps what replay protection needs: the highest index each evicted source authenticated and the replay
  * window below it, sixteen bytes per source, for the lifetime of the transformer, as RFC 3711 section 3.3.2 keeps a
  * replay list for the lifetime of the key. An evicted source that sends again resumes from that state, so it keeps
- * its rollover counter and a packet recorded before the eviction is still refused as a replay. The transformer keeps
+ * its rollover counter and a packet recorded before the eviction is still refused as a replay. A source a thread is
+ * unprotecting a packet of is never evicted, so the state kept includes every index it accepted, whichever threads its
+ * packets and the admissions of other sources arrive on. The transformer keeps
  * the state of at most {@value #RETIRED_PER_SOURCE} times the bound of evicted sources per table; once it holds that
  * many and its contexts fill the bound, a packet from a source it has never seen is refused with
  * {@link SrtpErrorStatus#KEY_EXPIRED} rather than evicting a source whose replay state could not be kept: the session
@@ -181,36 +183,41 @@ public final class SrtpTransformer implements AutoCloseable {
         }
         var ssrc = rtpSsrc(packet);
         var context = rtpContexts.get(ssrc);
-        if (context == null) {
-            synchronized (admissionLock) {
-                context = rtpContexts.get(ssrc);
-                if (context == null) {
-                    var retired = retiredRtp.find(ssrc);
-                    if (retired < 0 && !canAdmit(rtpContexts, retiredRtp)) {
-                        return SrtpErrorStatus.KEY_EXPIRED;
+        while (true) {
+            if (context == null || context.retired()) {
+                synchronized (admissionLock) {
+                    context = rtpContexts.get(ssrc);
+                    if (context == null) {
+                        var retired = retiredRtp.find(ssrc);
+                        if (retired < 0 && !canAdmit(rtpContexts, retiredRtp)) {
+                            return SrtpErrorStatus.KEY_EXPIRED;
+                        }
+                        var candidate = spareRtp;
+                        if (candidate == null) {
+                            candidate = factory.newRtpContext(ssrc);
+                        } else {
+                            candidate.rebind(ssrc);
+                        }
+                        if (retired >= 0) {
+                            candidate.resumeStream(retiredRtp.index(retired), retiredRtp.window(retired));
+                        }
+                        var status = candidate.unprotect(packet);
+                        if (status == SrtpErrorStatus.OK) {
+                            spareRtp = null;
+                            admit(rtpContexts, retiredRtp, ssrc, candidate);
+                        } else {
+                            spareRtp = candidate;
+                        }
+                        return status;
                     }
-                    var candidate = spareRtp;
-                    if (candidate == null) {
-                        candidate = factory.newRtpContext(ssrc);
-                    } else {
-                        candidate.rebind(ssrc);
-                    }
-                    if (retired >= 0) {
-                        candidate.resumeStream(retiredRtp.index(retired), retiredRtp.window(retired));
-                    }
-                    var status = candidate.unprotect(packet);
-                    if (status == SrtpErrorStatus.OK) {
-                        spareRtp = null;
-                        admit(rtpContexts, retiredRtp, ssrc, candidate);
-                    } else {
-                        spareRtp = candidate;
-                    }
-                    return status;
                 }
             }
+            var status = unprotectWith(context, packet);
+            if (status != null) {
+                return status;
+            }
+            context = null;
         }
-        touch(context);
-        return context.unprotect(packet);
     }
 
     /**
@@ -245,36 +252,41 @@ public final class SrtpTransformer implements AutoCloseable {
         }
         var ssrc = rtcpSsrc(packet);
         var context = rtcpContexts.get(ssrc);
-        if (context == null) {
-            synchronized (admissionLock) {
-                context = rtcpContexts.get(ssrc);
-                if (context == null) {
-                    var retired = retiredRtcp.find(ssrc);
-                    if (retired < 0 && !canAdmit(rtcpContexts, retiredRtcp)) {
-                        return SrtpErrorStatus.KEY_EXPIRED;
+        while (true) {
+            if (context == null || context.retired()) {
+                synchronized (admissionLock) {
+                    context = rtcpContexts.get(ssrc);
+                    if (context == null) {
+                        var retired = retiredRtcp.find(ssrc);
+                        if (retired < 0 && !canAdmit(rtcpContexts, retiredRtcp)) {
+                            return SrtpErrorStatus.KEY_EXPIRED;
+                        }
+                        var candidate = spareRtcp;
+                        if (candidate == null) {
+                            candidate = factory.newRtcpContext(ssrc);
+                        } else {
+                            candidate.rebind(ssrc);
+                        }
+                        if (retired >= 0) {
+                            candidate.resumeStream(retiredRtcp.index(retired), retiredRtcp.window(retired));
+                        }
+                        var status = candidate.unprotect(packet);
+                        if (status == SrtpErrorStatus.OK) {
+                            spareRtcp = null;
+                            admit(rtcpContexts, retiredRtcp, ssrc, candidate);
+                        } else {
+                            spareRtcp = candidate;
+                        }
+                        return status;
                     }
-                    var candidate = spareRtcp;
-                    if (candidate == null) {
-                        candidate = factory.newRtcpContext(ssrc);
-                    } else {
-                        candidate.rebind(ssrc);
-                    }
-                    if (retired >= 0) {
-                        candidate.resumeStream(retiredRtcp.index(retired), retiredRtcp.window(retired));
-                    }
-                    var status = candidate.unprotect(packet);
-                    if (status == SrtpErrorStatus.OK) {
-                        spareRtcp = null;
-                        admit(rtcpContexts, retiredRtcp, ssrc, candidate);
-                    } else {
-                        spareRtcp = candidate;
-                    }
-                    return status;
                 }
             }
+            var status = unprotectWith(context, packet);
+            if (status != null) {
+                return status;
+            }
+            context = null;
         }
-        touch(context);
-        return context.unprotect(packet);
     }
 
     /**
@@ -298,6 +310,27 @@ public final class SrtpTransformer implements AutoCloseable {
                 context.protecting = true;
             }
             return context;
+        }
+    }
+
+    /**
+     * Unprotects a packet with the context of its source unless the context was evicted, holding the context so that
+     * an eviction cannot snapshot its replay state while the packet is being authenticated.
+     *
+     * @return the outcome, or {@code null} if the context was evicted and the source must be looked up again
+     */
+    private SrtpErrorStatus unprotectWith(BaseSrtpCryptoContext context, SrtpPacket packet) {
+        if (!context.enter()) {
+            return null;
+        }
+        try {
+            touch(context);
+            return switch (context) {
+                case SrtpCryptoContext rtp -> rtp.unprotect(packet);
+                case SrtcpCryptoContext rtcp -> rtcp.unprotect(packet);
+            };
+        } finally {
+            context.exit();
         }
     }
 
@@ -337,7 +370,8 @@ public final class SrtpTransformer implements AutoCloseable {
 
     /**
      * Removes the least recently used eighth, at least one, of a table's unprotecting contexts once they fill it,
-     * keeping the replay state of each, and fewer when there is no room to keep that many.
+     * keeping the replay state of each, and fewer when there is no room to keep that many. A context a thread is
+     * unprotecting with is skipped for the next least recently used one, since its replay state is still changing.
      */
     private <C extends BaseSrtpCryptoContext> void evict(SourceTable<C> table, RetiredSources retired) {
         var candidates = new ArrayList<C>(table.size());
@@ -351,13 +385,23 @@ public final class SrtpTransformer implements AutoCloseable {
         }
         candidates.sort(Comparator.comparingLong(context -> context.lastUse));
         var count = Math.max(1, candidates.size() / 8);
-        for (var index = 0; index < count; index++) {
+        var evicted = 0;
+        for (var index = 0; index < candidates.size() && evicted < count; index++) {
             var context = candidates.get(index);
+            if (!context.retire()) {
+                continue;
+            }
+            if (context.protecting) {
+                context.unretire();
+                continue;
+            }
             var highest = context.retiredIndex();
             if (highest >= 0 && !retired.put(context.ssrc(), highest, context.retiredWindow())) {
+                context.unretire();
                 return;
             }
             table.remove(context.ssrc());
+            evicted++;
         }
     }
 

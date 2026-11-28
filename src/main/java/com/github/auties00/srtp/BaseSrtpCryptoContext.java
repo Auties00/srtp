@@ -6,6 +6,9 @@ import com.github.auties00.srtp.internal.GcmCipher;
 import com.github.auties00.srtp.internal.HmacAuthenticator;
 import com.github.auties00.srtp.internal.SessionKeys;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+
 /**
  * The state shared by the RTP and RTCP crypto contexts: the synchronization source, the policy, the current
  * session keys, and the cipher and authenticator instances built from them. It also holds the reusable
@@ -73,6 +76,81 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
 
     /** Whether a {@link SrtpTransformer} created the context to protect, which makes it exempt from eviction. */
     boolean protecting;
+
+    /** {@link #use}: no thread is unprotecting a packet with the context and it is still in its transformer's table. */
+    private static final int IDLE = 0;
+    /** {@link #use}: a thread is unprotecting a packet with the context. */
+    private static final int BUSY = 1;
+    /** {@link #use}: the transformer evicted the context; it never transforms again. */
+    private static final int RETIRED = 2;
+
+    /** How many times {@link #enter()} spins on a busy context before it yields its thread. */
+    private static final int SPINS_BEFORE_YIELD = 64;
+
+    private static final VarHandle USE;
+
+    static {
+        try {
+            USE = MethodHandles.lookup().findVarHandle(BaseSrtpCryptoContext.class, "use", int.class);
+        } catch (ReflectiveOperationException exception) {
+            throw new ExceptionInInitializerError(exception);
+        }
+    }
+
+    /**
+     * Whether a thread is unprotecting a packet with the context, or the transformer that held it evicted it:
+     * {@link #IDLE}, {@link #BUSY} or {@link #RETIRED}. An eviction can only retire an idle context, so the replay
+     * state it keeps includes every index the context accepted, and an unprotect never runs on a retired one.
+     */
+    @SuppressWarnings("unused")
+    private volatile int use;
+
+    /**
+     * Claims the context for unprotecting one packet, waiting while another thread holds it.
+     *
+     * @return {@code true} once claimed, {@code false} if the transformer evicted the context, which must then not be
+     * used: the caller looks the source up again
+     */
+    final boolean enter() {
+        for (var spins = 0; ; spins++) {
+            var state = (int) USE.getAcquire(this);
+            if (state == RETIRED) {
+                return false;
+            }
+            if (state == IDLE && USE.compareAndSet(this, IDLE, BUSY)) {
+                return true;
+            }
+            if (spins < SPINS_BEFORE_YIELD) {
+                Thread.onSpinWait();
+            } else {
+                Thread.yield();
+            }
+        }
+    }
+
+    /** Releases a context claimed by {@link #enter()}, publishing the replay state the unprotect left. */
+    final void exit() {
+        USE.setRelease(this, IDLE);
+    }
+
+    /**
+     * Retires the context for eviction if no thread is unprotecting with it.
+     *
+     * @return whether the context was idle and is now retired; a retired context's replay state is final
+     */
+    final boolean retire() {
+        return USE.compareAndSet(this, IDLE, RETIRED);
+    }
+
+    /** Returns a context retired by {@link #retire()} to use, when its eviction is abandoned. */
+    final void unretire() {
+        USE.setRelease(this, IDLE);
+    }
+
+    /** {@return whether the transformer that held the context evicted it} */
+    final boolean retired() {
+        return (int) USE.getAcquire(this) == RETIRED;
+    }
 
     /** The array a packet held in a direct buffer is transformed in, grown on demand. */
     private byte[] staging = new byte[0];
