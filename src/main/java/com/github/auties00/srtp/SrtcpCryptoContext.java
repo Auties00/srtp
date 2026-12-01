@@ -8,6 +8,8 @@ import com.github.auties00.srtp.internal.SessionKeys;
 import com.github.auties00.srtp.internal.SrtcpUtils;
 import com.github.auties00.srtp.internal.SrtpKeyDerivation;
 
+import java.util.Arrays;
+
 /**
  * Protects and unprotects the RTCP packets of a single synchronization source (RFC 3711, RFC 7714).
  *
@@ -333,8 +335,7 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
     private void buildCounterModeIv(int index) {
         var salt = this.salt;
         System.arraycopy(salt, 0, iv, 0, salt.length);
-        iv[14] = 0;
-        iv[15] = 0;
+        Arrays.fill(iv, Math.min(salt.length, 14), 16, (byte) 0);
         iv[4] ^= (byte) (ssrc >>> 24);
         iv[5] ^= (byte) (ssrc >>> 16);
         iv[6] ^= (byte) (ssrc >>> 8);
@@ -348,6 +349,9 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
     private void buildGaloisModeIv(int index) {
         var salt = this.salt;
         System.arraycopy(salt, 0, iv, 0, salt.length);
+        if (salt.length < 12) {
+            Arrays.fill(iv, salt.length, 12, (byte) 0);
+        }
         iv[2] ^= (byte) (ssrc >>> 24);
         iv[3] ^= (byte) (ssrc >>> 16);
         iv[4] ^= (byte) (ssrc >>> 8);
