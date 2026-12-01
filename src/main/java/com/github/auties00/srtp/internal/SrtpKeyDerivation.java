@@ -2,15 +2,23 @@ package com.github.auties00.srtp.internal;
 
 import com.github.auties00.srtp.SrtpException;
 import com.github.auties00.srtp.SrtpPolicy;
-import com.github.auties00.srtp.internal.kdf.SrtpKdfParameterSpec;
-import com.github.auties00.srtp.internal.kdf.SrtpKdfProvider;
 
-import javax.crypto.KDF;
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 import java.security.GeneralSecurityException;
 
 /**
  * Derives the RTP and RTCP {@link SessionKeys} from a master key and salt, using the SRTP key-derivation
- * function through the standard {@link KDF} API.
+ * function of RFC 3711, section 4.3.
+ *
+ * <p>The derivation is a pseudo-random function built on AES in counter mode: the master salt is placed in a
+ * 16-byte block, the derivation label is exclusive-ored into byte seven of that block and the derivation index
+ * into bytes eight to thirteen, and the block is used as the counter-mode initialization vector for encrypting
+ * a run of zero bytes. The leading bytes of the resulting keystream are the derived key. The same construction
+ * serves 128-, 192- and 256-bit master keys and both the 112-bit (AES-CM) and 96-bit (AES-GCM) master salts.
+ * The AES cipher comes from the platform providers: a {@code javax.crypto} engine served by a provider of this
+ * unsigned jar would be refused by JDK builds that only accept signed JCE providers.
  *
  * <p>The RFC 3711 labels are fixed: {@code 0}, {@code 1}, {@code 2} select the RTP encryption, authentication
  * and salt keys; {@code 3}, {@code 4}, {@code 5} select the RTCP ones. Derivation happens once per master
@@ -23,6 +31,9 @@ public final class SrtpKeyDerivation {
     private static final byte LABEL_RTCP_ENCRYPTION = 0x03;
     private static final byte LABEL_RTCP_AUTHENTICATION = 0x04;
     private static final byte LABEL_RTCP_SALT = 0x05;
+
+    private static final int PRF_BLOCK = 16;
+    private static final int LABEL_INDEX = 7;
 
     private static final byte[] EMPTY = new byte[0];
 
@@ -56,25 +67,39 @@ public final class SrtpKeyDerivation {
     private static SessionKeys derive(byte[] masterKey, byte[] masterSalt, SrtpPolicy policy,
                                       byte encryptionLabel, byte authenticationLabel, byte saltLabel,
                                       long derivationIndex) {
+        if (masterSalt.length > PRF_BLOCK) {
+            throw new SrtpException("SRTP key derivation failed: master salt is too long");
+        }
         try {
-            var kdf = KDF.getInstance("SRTPKDF", SrtpKdfProvider.INSTANCE);
-            var encryptionKey = deriveOne(kdf, masterKey, masterSalt, encryptionLabel,
+            var cipher = Cipher.getInstance("AES/CTR/NoPadding");
+            var key = new SecretKeySpec(masterKey, "AES");
+            var encryptionKey = deriveOne(cipher, key, masterSalt, encryptionLabel,
                     policy.encryptionKeyLength(), derivationIndex);
-            var authenticationKey = deriveOne(kdf, masterKey, masterSalt, authenticationLabel,
+            var authenticationKey = deriveOne(cipher, key, masterSalt, authenticationLabel,
                     policy.authenticationKeyLength(), derivationIndex);
-            var salt = deriveOne(kdf, masterKey, masterSalt, saltLabel, policy.saltLength(), derivationIndex);
+            var salt = deriveOne(cipher, key, masterSalt, saltLabel, policy.saltLength(), derivationIndex);
             return new SessionKeys(encryptionKey, authenticationKey, salt);
         } catch (GeneralSecurityException e) {
             throw new SrtpException("SRTP key derivation failed", e);
         }
     }
 
-    private static byte[] deriveOne(KDF kdf, byte[] masterKey, byte[] masterSalt, byte label, int length,
-                                    long derivationIndex) throws GeneralSecurityException {
+    private static byte[] deriveOne(Cipher cipher, SecretKeySpec masterKey, byte[] masterSalt, byte label,
+                                    int length, long derivationIndex) throws GeneralSecurityException {
         if (length <= 0) {
             return EMPTY;
         }
-        return kdf.deriveData(
-                new SrtpKdfParameterSpec(masterKey, masterSalt, label, length, derivationIndex));
+        var iv = new byte[PRF_BLOCK];
+        System.arraycopy(masterSalt, 0, iv, 0, masterSalt.length);
+        iv[LABEL_INDEX] ^= label;
+        // fold the 48-bit derivation index r into the key identifier (zero when the rate is zero)
+        iv[8] ^= (byte) (derivationIndex >>> 40);
+        iv[9] ^= (byte) (derivationIndex >>> 32);
+        iv[10] ^= (byte) (derivationIndex >>> 24);
+        iv[11] ^= (byte) (derivationIndex >>> 16);
+        iv[12] ^= (byte) (derivationIndex >>> 8);
+        iv[13] ^= (byte) derivationIndex;
+        cipher.init(Cipher.ENCRYPT_MODE, masterKey, new IvParameterSpec(iv));
+        return cipher.doFinal(new byte[length]);
     }
 }

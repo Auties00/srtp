@@ -9,10 +9,8 @@ way WebRTC, SIP and other real-time media stacks require. It is a spiritual succ
 
 ## Requirements
 
-- **Java 25 or newer.** 
-  
-  Java 25 is the first long-term-support release to ship the finalized `javax.crypto.KDF`
-  API, which this library builds on, which is the reason why it was chosen as the minimum version required.
+- **Java 25 or newer.** All cryptography comes from the platform's own providers, so the library runs on
+  every JDK build, including those that only accept signed JCE providers.
 
 ## Installation
 
