@@ -558,13 +558,7 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         }
         ctrCipher.doFinal(buffer, region2Offset, region2Length, region2Offset);
 
-        if (hmac != null) {
-            var authenticatedLength = packet.length();
-            writeRollover((int) guessedRollover);
-            hmac.computeTag(buffer, offset, authenticatedLength, rolloverBuffer, buffer,
-                    offset + authenticatedLength);
-            packet.growLength(tagLength);
-        }
+        authenticate(packet, sequenceNumber);
         update(sequenceNumber, index);
         return SrtpErrorStatus.OK;
     }
@@ -657,6 +651,18 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
             writeRollover((int) guessedRollover);
             hmac.computeTag(buffer, offset, authenticatedLength, rolloverBuffer, computedTag, 0);
             if (!ConstantTime.equals(computedTag, 0, buffer, offset + authenticatedLength, tagLength)) {
+                return SrtpErrorStatus.AUTH_FAIL;
+            }
+            packet.shrinkLength(tagLength);
+            length = packet.length();
+        } else if (policy.authentication() == SrtpPolicy.Authentication.AES_GCM) {
+            var authenticatedLength = length - tagLength;
+            buildGaloisModeIv((int) guessedRollover, sequenceNumber);
+            gcmCipher.initDecrypt(iv);
+            gcmCipher.updateAssociatedData(buffer, offset, authenticatedLength);
+            var result = gcmCipher.doFinal(buffer, offset + authenticatedLength, tagLength,
+                    offset + authenticatedLength);
+            if (result < 0) {
                 return SrtpErrorStatus.AUTH_FAIL;
             }
             packet.shrinkLength(tagLength);
