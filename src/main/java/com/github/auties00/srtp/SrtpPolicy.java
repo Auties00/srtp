@@ -11,7 +11,7 @@ import java.util.Objects;
  *
  * @param encryption               the encryption transform
  * @param encryptionKeyLength      the length of the session encryption key, in bytes
- * @param authentication           the message-authentication transform; {@link Authentication#NULL} when the
+ * @param authentication           the message-authentication transform; must be {@link Authentication#NULL} when the
  *                                 encryption transform is itself authenticated (AES-GCM)
  * @param authenticationKeyLength  the length of the session authentication key, in bytes
  * @param authenticationTagLength  the length of the authentication tag appended to every packet, in bytes;
@@ -75,7 +75,10 @@ public record SrtpPolicy(
         AES_GCM
     }
 
-    /** Validates that the algorithms are present, the lengths are non-negative and the replay window is in range. */
+    /**
+     * Validates that the algorithms are present and compatible, the lengths are non-negative and the replay window is
+     * in range.
+     */
     public SrtpPolicy {
         Objects.requireNonNull(encryption, "encryption");
         Objects.requireNonNull(authentication, "authentication");
@@ -88,6 +91,9 @@ public record SrtpPolicy(
         if ((encryption == Encryption.AES_GCM || authentication == Authentication.AES_GCM)
                 && authenticationTagLength != 16) {
             throw new IllegalArgumentException("AES-GCM requires a 16-byte authentication tag");
+        }
+        if (encryption == Encryption.AES_GCM && authentication != Authentication.NULL) {
+            throw new IllegalArgumentException("AES-GCM encryption authenticates itself and takes no separate authentication");
         }
         if (cryptex && encryption != Encryption.AES_CTR && encryption != Encryption.AES_GCM) {
             throw new IllegalArgumentException("cryptex requires AES_CTR or AES_GCM encryption");
