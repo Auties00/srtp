@@ -28,6 +28,13 @@ import java.lang.invoke.VarHandle;
  * the committed one, the ones a genuine stream crosses into or reorders back from, stay cached while the others are
  * evicted least recently used first.
  *
+ * <p>Deriving the engines of an interval that is neither cached nor next to the committed one costs far more than
+ * checking a tag, and an incoming packet can name any of thousands of such intervals before it authenticates. Those
+ * derivations are therefore rationed: each spends one of at most {@value #FAR_DERIVATION_BUDGET} credits, every
+ * packet that authenticates or is protected earns one back, and every {@value #FAR_DERIVATION_REFILL} incoming
+ * packets earn one more, so a genuine stream that jumps far ahead after a credit-draining flood still gets through.
+ * An incoming packet whose interval cannot be derived is refused as unauthenticated.
+ *
  * <p>A context is bound to a single stream and is not thread-safe.
  */
 abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryptoContext {
@@ -55,6 +62,15 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
     private long useClock;
     /** The number of session-key derivations made after construction; for tests only. */
     int derivations;
+
+    /** The most credits for deriving the engines of a far interval for an incoming packet a context holds. */
+    static final int FAR_DERIVATION_BUDGET = 8;
+    /** The number of incoming packets, authentic or not, that earn one far-derivation credit. */
+    static final int FAR_DERIVATION_REFILL = 64;
+    /** The credits left for deriving far intervals for incoming packets, at most {@link #FAR_DERIVATION_BUDGET}. */
+    private int farDerivationCredits = FAR_DERIVATION_BUDGET;
+    /** The incoming packets seen since the last credit {@link #FAR_DERIVATION_REFILL} of them earned. */
+    private int inboundSinceRefill;
 
     /** The session salt, copied so that closing the factory that derived it cannot change it under the context. */
     byte[] salt;
@@ -233,7 +249,7 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
         if (keyDerivationRate == 0) {
             return;
         }
-        activate(engines(Long.divideUnsigned(index, keyDerivationRate)));
+        activate(engines(Long.divideUnsigned(index, keyDerivationRate), false));
         commitInterval();
     }
 
@@ -241,12 +257,31 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
      * Selects the engines of the interval of an incoming packet's {@code index}, read from the packet before it is
      * authenticated, without committing it: the committed interval moves only through {@link #commitInterval()},
      * once the packet authenticates. A no-op when the rate is zero.
+     *
+     * @return {@code false} if the interval is far from the committed one, not cached, and no derivation credit is
+     * left, so the packet cannot be checked and is refused as unauthenticated; {@code true} otherwise
      */
-    final void selectInboundInterval(long index) {
+    final boolean selectInboundInterval(long index) {
         if (keyDerivationRate == 0) {
-            return;
+            return true;
         }
-        activate(engines(Long.divideUnsigned(index, keyDerivationRate)));
+        if (++inboundSinceRefill >= FAR_DERIVATION_REFILL) {
+            inboundSinceRefill = 0;
+            earnFarDerivationCredit();
+        }
+        var engines = engines(Long.divideUnsigned(index, keyDerivationRate), true);
+        if (engines == null) {
+            return false;
+        }
+        activate(engines);
+        return true;
+    }
+
+    /** Adds one far-derivation credit, up to {@link #FAR_DERIVATION_BUDGET}. */
+    private void earnFarDerivationCredit() {
+        if (farDerivationCredits < FAR_DERIVATION_BUDGET) {
+            farDerivationCredits++;
+        }
     }
 
     /**
@@ -254,7 +289,11 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
      * authenticated; the previously committed engines stay cached. A no-op when the rate is zero.
      */
     final void commitInterval() {
-        if (keyDerivationRate == 0 || active == committed) {
+        if (keyDerivationRate == 0) {
+            return;
+        }
+        earnFarDerivationCredit();
+        if (active == committed) {
             return;
         }
         for (var slot = 0; slot < cached.length; slot++) {
@@ -269,9 +308,11 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
 
     /**
      * {@return the engines of {@code interval}}: the committed ones, cached ones, or ones derived now into an unused
-     * slot or else the slot of the least recently used interval that is not next to the committed one
+     * slot or else the slot of the least recently used interval that is not next to the committed one; {@code null}
+     * when {@code inbound} and the interval, neither cached nor next to the committed one, has no credit left to be
+     * derived
      */
-    private IntervalEngines engines(long interval) {
+    private IntervalEngines engines(long interval, boolean inbound) {
         if (interval == committed.interval) {
             return committed;
         }
@@ -280,6 +321,12 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
                 engines.lastUse = ++useClock;
                 return engines;
             }
+        }
+        if (inbound && interval != committed.interval - 1 && interval != committed.interval + 1) {
+            if (farDerivationCredits == 0) {
+                return null;
+            }
+            farDerivationCredits--;
         }
         var victim = -1;
         for (var slot = 0; slot < cached.length; slot++) {
