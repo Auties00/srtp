@@ -271,7 +271,9 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         if (admitted != SrtpErrorStatus.OK) {
             return admitted;
         }
-        selectInboundInterval(index);
+        if (!selectInboundInterval(index)) {
+            return SrtpErrorStatus.AUTH_FAIL;
+        }
 
         if (policy.encryption() == SrtpPolicy.Encryption.AES_GCM) {
             var dataLength = length - headerLength;
@@ -586,7 +588,9 @@ public final class SrtpCryptoContext extends BaseSrtpCryptoContext {
         if (admitted != SrtpErrorStatus.OK) {
             return admitted;
         }
-        selectInboundInterval(index);
+        if (!selectInboundInterval(index)) {
+            return SrtpErrorStatus.AUTH_FAIL;
+        }
 
         var region1Offset = offset + RtpUtils.FIXED_HEADER_LENGTH;
         var region1Length = csrcLength;
