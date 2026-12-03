@@ -109,6 +109,8 @@ class SrtpValidationTest {
                                           byte[] plaintext, byte[] expected) {
         try (var factory = new SrtpContextFactory(key, salt, suite)) {
             var context = factory.newRtcpContext(SSRC);
+            // the vectors carry SRTCP index 1
+            context.setNextIndexForTesting(1);
             var packet = sized(plaintext, context.protectionOverhead());
             assertEquals(SrtpErrorStatus.OK, context.protect(packet));
             assertArrayEquals(expected, packet.toByteArray());

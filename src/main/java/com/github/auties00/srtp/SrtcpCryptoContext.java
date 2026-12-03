@@ -19,7 +19,8 @@ import java.util.Arrays;
  * {@link SrtpPolicy#replayWindowSize()} packets. It is obtained from a {@link SrtpContextFactory} and driven by one thread at a time.
  */
 public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
-    private int sentIndex;
+    /** The SRTCP index the next protected packet carries, from 0; negative once all {@code 2^31} are used. */
+    private int nextSendIndex;
 
     private boolean indexInitialized;
     private int highestIndex;
@@ -41,7 +42,7 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
 
     @Override
     void resetStream() {
-        sentIndex = 0;
+        nextSendIndex = 0;
         indexInitialized = false;
         highestIndex = 0;
         replayWindow.clear();
@@ -288,17 +289,20 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
         return SrtpErrorStatus.OK;
     }
 
-    /** Makes {@code index}, between 1 and {@code 2^31 - 1}, the next SRTCP index to send; for tests only. */
+    /** Makes {@code index}, between 0 and {@code 2^31 - 1}, the next SRTCP index to send; for tests only. */
     void setNextIndexForTesting(int index) {
-        sentIndex = index - 1;
+        nextSendIndex = index;
     }
 
     /** {@return the next SRTCP index to send, or -1 once the 31-bit index space is used up} */
     private int nextIndex() {
-        if (sentIndex == SrtcpUtils.INDEX_MASK) {
+        var index = nextSendIndex;
+        if (index < 0) {
             return -1;
         }
-        return ++sentIndex;
+        // RFC 3711 section 3.4: the first packet carries index 0; past 2^31 - 1 the field wraps negative
+        nextSendIndex = index + 1;
+        return index;
     }
 
     private SrtpErrorStatus checkReplay(int index) {
