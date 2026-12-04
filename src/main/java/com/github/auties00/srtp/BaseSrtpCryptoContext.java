@@ -171,7 +171,7 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
     /** The array a packet held in a direct buffer is transformed in, grown on demand. */
     private byte[] staging = new byte[0];
     /** The packet over {@link #staging}, recreated when the array grows. */
-    private SrtpPacket stagingPacket;
+    private SrtpPacket stagingPacket = new SrtpPacket(staging, 0, 0);
 
     BaseSrtpCryptoContext(long ssrc, SrtpPolicy policy, SessionKeys initialKeys,
                           byte[] masterKey, byte[] masterSalt, long keyDerivationRate) {
