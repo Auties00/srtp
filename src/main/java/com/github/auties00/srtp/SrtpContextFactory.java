@@ -34,7 +34,8 @@ public final class SrtpContextFactory implements AutoCloseable {
     int contextsCreated;
 
     /**
-     * Creates a factory for a standard crypto suite, using the same suite for RTP and RTCP.
+     * Creates a factory for a standard crypto suite, protecting RTP with {@link SrtpCryptoSuite#policy()} and RTCP
+     * with {@link SrtpCryptoSuite#srtcpPolicy()}.
      *
      * @param masterKey  the master key, whose length must match {@link SrtpCryptoSuite#masterKeyLength()}
      * @param masterSalt the master salt, whose length must match {@link SrtpCryptoSuite#masterSaltLength()}
@@ -42,7 +43,7 @@ public final class SrtpContextFactory implements AutoCloseable {
      * @throws SrtpException if the keying material has the wrong length
      */
     public SrtpContextFactory(byte[] masterKey, byte[] masterSalt, SrtpCryptoSuite suite) {
-        this(masterKey, masterSalt, checkSuite(suite, masterKey, masterSalt), suite.policy());
+        this(masterKey, masterSalt, checkSuite(suite, masterKey, masterSalt), suite.srtcpPolicy());
     }
 
     /**

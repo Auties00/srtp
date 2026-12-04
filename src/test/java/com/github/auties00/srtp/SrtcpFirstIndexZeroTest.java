@@ -31,7 +31,7 @@ class SrtcpFirstIndexZeroTest {
         var bytes = packet.toByteArray();
         // AES-GCM puts the index word last (RFC 7714 section 9.1), the RFC 3711 transforms before the tag
         var wordOffset = suite.policy().isAead() ? bytes.length - 4
-                : bytes.length - 4 - suite.policy().authenticationTagLength();
+                : bytes.length - 4 - suite.srtcpPolicy().authenticationTagLength();
         var word = ((bytes[wordOffset] & 0xFF) << 24) | ((bytes[wordOffset + 1] & 0xFF) << 16)
                 | ((bytes[wordOffset + 2] & 0xFF) << 8) | (bytes[wordOffset + 3] & 0xFF);
         return word & 0x7FFFFFFF;
