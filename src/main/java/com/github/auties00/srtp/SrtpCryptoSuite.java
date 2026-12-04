@@ -8,7 +8,9 @@ import com.github.auties00.srtp.SrtpPolicy.Encryption;
  * profiles (RFC 7714). The enum constant names match the identifiers used on the wire, so a suite negotiated
  * as a string can be resolved with {@link #valueOf(String)} or {@link #fromLabel(String)}.
  *
- * <p>Each suite maps to an immutable {@link SrtpPolicy} through {@link #policy()}.
+ * <p>Each suite maps to an immutable {@link SrtpPolicy} for SRTP through {@link #policy()} and one for SRTCP
+ * through {@link #srtcpPolicy()}. The two differ only for the 32-bit HMAC-SHA1 suites, which shorten the SRTP tag
+ * but keep an 80-bit SRTCP tag.
  */
 public enum SrtpCryptoSuite {
     /** AES-128 counter mode with an 80-bit HMAC-SHA1 tag (RFC 4568). */
@@ -35,15 +37,34 @@ public enum SrtpCryptoSuite {
     /** No encryption, 32-bit HMAC-SHA1 authentication only (RFC 4568). */
     NULL_HMAC_SHA1_32(new SrtpPolicy(Encryption.NULL, 0, Authentication.HMAC_SHA1, 20, 4, 0));
 
+    /** The SRTCP authentication tag length of the HMAC-SHA1 suites, in bytes. */
+    private static final int SRTCP_HMAC_SHA1_TAG_LENGTH = 10;
+
     private final SrtpPolicy policy;
+    private final SrtpPolicy srtcpPolicy;
 
     SrtpCryptoSuite(SrtpPolicy policy) {
         this.policy = policy;
+        this.srtcpPolicy = policy.authentication() == Authentication.HMAC_SHA1
+                && policy.authenticationTagLength() < SRTCP_HMAC_SHA1_TAG_LENGTH
+                ? new SrtpPolicy(policy.encryption(), policy.encryptionKeyLength(), policy.authentication(),
+                        policy.authenticationKeyLength(), SRTCP_HMAC_SHA1_TAG_LENGTH, policy.saltLength())
+                : policy;
     }
 
-    /** {@return the immutable policy described by this suite} */
+    /** {@return the immutable policy this suite gives SRTP} */
     public SrtpPolicy policy() {
         return policy;
+    }
+
+    /**
+     * {@return the immutable policy this suite gives SRTCP}
+     *
+     * <p>This is {@link #policy()}, except for the 32-bit HMAC-SHA1 suites, whose definitions authenticate SRTCP
+     * with an 80-bit tag (RFC 4568 section 6.2, RFC 5764 section 4.1.2, RFC 6188).
+     */
+    public SrtpPolicy srtcpPolicy() {
+        return srtcpPolicy;
     }
 
     /** {@return the required length of the master key for this suite, in bytes} */

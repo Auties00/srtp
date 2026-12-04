@@ -119,16 +119,16 @@ seen before only once that source's first packet authenticates, and `removeSourc
 
 ## Supported crypto suites
 
-| Suite                     | Encryption      | Authentication    | Master key | Reference |
-|---------------------------|-----------------|-------------------|------------|-----------|
-| `AES_CM_128_HMAC_SHA1_80` | AES-128 counter | HMAC-SHA1, 80-bit | 16 bytes   | RFC 4568  |
-| `AES_CM_128_HMAC_SHA1_32` | AES-128 counter | HMAC-SHA1, 32-bit | 16 bytes   | RFC 4568  |
-| `AES_256_CM_HMAC_SHA1_80` | AES-256 counter | HMAC-SHA1, 80-bit | 32 bytes   | RFC 6188  |
-| `AES_256_CM_HMAC_SHA1_32` | AES-256 counter | HMAC-SHA1, 32-bit | 32 bytes   | RFC 6188  |
-| `AEAD_AES_128_GCM`        | AES-128 GCM     | built in (AEAD)   | 16 bytes   | RFC 7714  |
-| `AEAD_AES_256_GCM`        | AES-256 GCM     | built in (AEAD)   | 32 bytes   | RFC 7714  |
-| `NULL_HMAC_SHA1_80`       | none            | HMAC-SHA1, 80-bit | 16 bytes   | RFC 4568  |
-| `NULL_HMAC_SHA1_32`       | none            | HMAC-SHA1, 32-bit | 16 bytes   | RFC 4568  |
+| Suite                     | Encryption      | Authentication                       | Master key | Reference |
+|---------------------------|-----------------|--------------------------------------|------------|-----------|
+| `AES_CM_128_HMAC_SHA1_80` | AES-128 counter | HMAC-SHA1, 80-bit                    | 16 bytes   | RFC 4568  |
+| `AES_CM_128_HMAC_SHA1_32` | AES-128 counter | HMAC-SHA1, 32-bit SRTP, 80-bit SRTCP | 16 bytes   | RFC 4568  |
+| `AES_256_CM_HMAC_SHA1_80` | AES-256 counter | HMAC-SHA1, 80-bit                    | 32 bytes   | RFC 6188  |
+| `AES_256_CM_HMAC_SHA1_32` | AES-256 counter | HMAC-SHA1, 32-bit SRTP, 80-bit SRTCP | 32 bytes   | RFC 6188  |
+| `AEAD_AES_128_GCM`        | AES-128 GCM     | built in (AEAD)                      | 16 bytes   | RFC 7714  |
+| `AEAD_AES_256_GCM`        | AES-256 GCM     | built in (AEAD)                      | 32 bytes   | RFC 7714  |
+| `NULL_HMAC_SHA1_80`       | none            | HMAC-SHA1, 80-bit                    | 16 bytes   | RFC 4568  |
+| `NULL_HMAC_SHA1_32`       | none            | HMAC-SHA1, 32-bit SRTP, 80-bit SRTCP | 16 bytes   | RFC 4568  |
 
 A `SrtpPolicy` can also be constructed directly for a non-standard combination.
 
