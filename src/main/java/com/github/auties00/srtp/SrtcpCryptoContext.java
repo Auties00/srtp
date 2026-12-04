@@ -199,6 +199,11 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
         }
         var indexWord = RtpUtils.readInt(buffer, offset + length - tagLength - 4);
         var index = indexWord & SrtcpUtils.INDEX_MASK;
+        var encrypted = (indexWord & SrtcpUtils.ENCRYPTED_FLAG) != 0;
+        if (encrypted && policy.encryption() == SrtpPolicy.Encryption.NULL) {
+            // the flag claims an encryption this policy has no key for
+            return SrtpErrorStatus.INVALID_PACKET;
+        }
         if (policy.receiveReplayProtection()) {
             var replay = checkReplay(index);
             if (replay != SrtpErrorStatus.OK) {
@@ -215,7 +220,6 @@ public final class SrtcpCryptoContext extends BaseSrtpCryptoContext {
                 return SrtpErrorStatus.AUTH_FAIL;
             }
         }
-        var encrypted = (indexWord & SrtcpUtils.ENCRYPTED_FLAG) != 0;
         var payloadLength = length - tagLength - 4 - SrtcpUtils.HEADER_LENGTH;
         if (encrypted && policy.encryption() == SrtpPolicy.Encryption.AES_CTR) {
             buildCounterModeIv(index);
