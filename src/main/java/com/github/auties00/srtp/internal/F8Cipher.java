@@ -24,8 +24,11 @@ public final class F8Cipher {
     private final byte[] ivPrime = new byte[16];
     private final byte[] block = new byte[16];
     private final byte[] previous = new byte[16];
+    private final int keyLength;
+    private boolean destroyed;
 
     public F8Cipher(byte[] encryptionKey, byte[] salt) {
+        this.keyLength = encryptionKey.length;
         var masked = encryptionKey.clone();
         for (var i = 0; i < masked.length; i++) {
             masked[i] ^= i < salt.length ? salt[i] : 0x55;
@@ -51,6 +54,9 @@ public final class F8Cipher {
      * @param length the number of bytes to transform
      */
     public void process(byte[] iv, byte[] buffer, int offset, int length) {
+        if (destroyed) {
+            throw new IllegalStateException("the key was destroyed");
+        }
         try {
             maskedEcb.update(iv, 0, 16, ivPrime, 0);
             Arrays.fill(previous, (byte) 0);
@@ -77,5 +83,26 @@ public final class F8Cipher {
         } catch (GeneralSecurityException e) {
             throw new SrtpException("AES-f8 transformation failed", e);
         }
+    }
+
+    /**
+     * Wipes the expanded keys of both block ciphers by re-keying them with zeros, and the keystream state; the
+     * cipher cannot be used afterwards.
+     */
+    public void destroy() {
+        if (destroyed) {
+            return;
+        }
+        destroyed = true;
+        var zero = new SecretKeySpec(new byte[keyLength], "AES");
+        try {
+            ecb.init(Cipher.ENCRYPT_MODE, zero);
+            maskedEcb.init(Cipher.ENCRYPT_MODE, zero);
+        } catch (GeneralSecurityException ignored) {
+            // the keystream state is wiped below either way
+        }
+        Arrays.fill(ivPrime, (byte) 0);
+        Arrays.fill(block, (byte) 0);
+        Arrays.fill(previous, (byte) 0);
     }
 }

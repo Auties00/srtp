@@ -23,7 +23,7 @@ public final class CtrCipher {
     private static final int MIN_SCRATCH = 2048;
 
     private final Cipher cipher;
-    private final SecretKeySpec key;
+    private final AesKey key;
     private byte[] scratch = new byte[MIN_SCRATCH];
 
     public CtrCipher(byte[] keyBytes) {
@@ -32,7 +32,7 @@ public final class CtrCipher {
         } catch (GeneralSecurityException e) {
             throw new SrtpException("AES/CTR is not available", e);
         }
-        this.key = new SecretKeySpec(keyBytes, "AES");
+        this.key = new AesKey(keyBytes);
     }
 
     /**
@@ -104,6 +104,23 @@ public final class CtrCipher {
             throw new SrtpException("AES/CTR transformation failed", e);
         }
         System.arraycopy(output, 0, buffer, outputOffset, length);
+    }
+
+    /**
+     * Wipes the key, and the cipher's expanded copy of it by re-keying the cipher with zeros; the cipher cannot be
+     * used afterwards.
+     */
+    public void destroy() {
+        if (key.isDestroyed()) {
+            return;
+        }
+        try {
+            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(new byte[key.length()], "AES"),
+                    new IvParameterSpec(new byte[16]));
+        } catch (GeneralSecurityException ignored) {
+            // the key is wiped below either way
+        }
+        key.destroy();
     }
 
     private byte[] scratch(int length) {

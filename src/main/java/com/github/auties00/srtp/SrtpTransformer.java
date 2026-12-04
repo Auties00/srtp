@@ -84,6 +84,9 @@ public final class SrtpTransformer implements AutoCloseable {
     /** The spare RTCP context rebound to each unknown source, or {@code null}; guarded by {@link #admissionLock}. */
     private SrtcpCryptoContext spareRtcp;
 
+    /** Whether {@link #close()} ran; a closed transformer transforms no packet. */
+    private volatile boolean closed;
+
     /**
      * Creates a transformer for a standard crypto suite.
      *
@@ -132,8 +135,10 @@ public final class SrtpTransformer implements AutoCloseable {
      *
      * @param packet the RTP packet to protect
      * @return the outcome of the transformation
+     * @throws IllegalStateException if the transformer was closed
      */
     public SrtpErrorStatus protectRtp(SrtpPacket packet) {
+        ensureOpen();
         if (packet.length() < RtpUtils.FIXED_HEADER_LENGTH) {
             return SrtpErrorStatus.INVALID_PACKET;
         }
@@ -155,9 +160,11 @@ public final class SrtpTransformer implements AutoCloseable {
      * @param destination where the SRTP packet is written
      * @return the outcome of the transformation
      * @throws IllegalArgumentException if the destination's backing store is too small
+     * @throws IllegalStateException    if the transformer was closed
      * @since 1.0.1
      */
     public SrtpErrorStatus protectRtp(SrtpPacket source, SrtpPacket destination) {
+        ensureOpen();
         if (source.length() < RtpUtils.FIXED_HEADER_LENGTH) {
             return SrtpErrorStatus.INVALID_PACKET;
         }
@@ -176,8 +183,10 @@ public final class SrtpTransformer implements AutoCloseable {
      *
      * @param packet the SRTP packet to unprotect
      * @return the outcome of the transformation
+     * @throws IllegalStateException if the transformer was closed
      */
     public SrtpErrorStatus unprotectRtp(SrtpPacket packet) {
+        ensureOpen();
         if (packet.length() < RtpUtils.FIXED_HEADER_LENGTH) {
             return SrtpErrorStatus.INVALID_PACKET;
         }
@@ -225,8 +234,10 @@ public final class SrtpTransformer implements AutoCloseable {
      *
      * @param packet the RTCP packet to protect
      * @return the outcome of the transformation
+     * @throws IllegalStateException if the transformer was closed
      */
     public SrtpErrorStatus protectRtcp(SrtpPacket packet) {
+        ensureOpen();
         if (packet.length() < SrtcpUtils.HEADER_LENGTH) {
             return SrtpErrorStatus.INVALID_PACKET;
         }
@@ -245,8 +256,10 @@ public final class SrtpTransformer implements AutoCloseable {
      *
      * @param packet the SRTCP packet to unprotect
      * @return the outcome of the transformation
+     * @throws IllegalStateException if the transformer was closed
      */
     public SrtpErrorStatus unprotectRtcp(SrtpPacket packet) {
+        ensureOpen();
         if (packet.length() < SrtcpUtils.HEADER_LENGTH) {
             return SrtpErrorStatus.INVALID_PACKET;
         }
@@ -410,10 +423,34 @@ public final class SrtpTransformer implements AutoCloseable {
         return factory;
     }
 
-    /** Closes the backing factory, wiping its key material. */
+    /**
+     * Closes the backing factory and wipes the key material of every context the transformer created, the master key
+     * and salt included; afterwards every transform throws {@link IllegalStateException}. It must not run while
+     * another thread transforms a packet.
+     */
     @Override
     public void close() {
-        factory.close();
+        synchronized (admissionLock) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            factory.close();
+            rtpContexts.forEach(BaseSrtpCryptoContext::destroy);
+            rtcpContexts.forEach(BaseSrtpCryptoContext::destroy);
+            if (spareRtp != null) {
+                spareRtp.destroy();
+            }
+            if (spareRtcp != null) {
+                spareRtcp.destroy();
+            }
+        }
+    }
+
+    private void ensureOpen() {
+        if (closed) {
+            throw new IllegalStateException("this SrtpTransformer has been closed");
+        }
     }
 
     /**
