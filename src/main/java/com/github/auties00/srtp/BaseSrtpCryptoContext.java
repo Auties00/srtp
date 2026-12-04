@@ -8,6 +8,7 @@ import com.github.auties00.srtp.internal.SessionKeys;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.util.Arrays;
 
 /**
  * The state shared by the RTP and RTCP crypto contexts: the synchronization source, the policy, the current
@@ -208,8 +209,18 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
             this.hmac = hmac;
         }
 
-        /** Wipes the authenticator's keyed state. */
+        /** Wipes the salt, the ciphers' keys and the authenticator's keyed state. */
         void destroy() {
+            Arrays.fill(salt, (byte) 0);
+            if (ctrCipher != null) {
+                ctrCipher.destroy();
+            }
+            if (gcmCipher != null) {
+                gcmCipher.destroy();
+            }
+            if (f8Cipher != null) {
+                f8Cipher.destroy();
+            }
             if (hmac != null) {
                 hmac.destroy();
             }
@@ -346,10 +357,35 @@ abstract sealed class BaseSrtpCryptoContext permits SrtpCryptoContext, SrtcpCryp
             cached[victim].destroy();
         }
         derivations++;
-        var engines = buildEngines(interval, deriveSessionKeys(masterKey, masterSalt, policy, interval));
+        var keys = deriveSessionKeys(masterKey, masterSalt, policy, interval);
+        IntervalEngines engines;
+        try {
+            engines = buildEngines(interval, keys);
+        } finally {
+            keys.destroy();
+        }
         engines.lastUse = ++useClock;
         cached[victim] = engines;
         return engines;
+    }
+
+    /**
+     * Wipes the key material of every interval the context holds, and the master key and salt it keeps under a
+     * non-zero key-derivation rate. The context cannot transform a packet afterwards.
+     */
+    final void destroy() {
+        committed.destroy();
+        if (cached != null) {
+            for (var engines : cached) {
+                if (engines != null) {
+                    engines.destroy();
+                }
+            }
+        }
+        if (masterKey != null) {
+            Arrays.fill(masterKey, (byte) 0);
+            Arrays.fill(masterSalt, (byte) 0);
+        }
     }
 
     /**

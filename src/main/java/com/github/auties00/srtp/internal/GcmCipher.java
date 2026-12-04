@@ -34,7 +34,7 @@ public final class GcmCipher {
     private static final int GCM_IV_LENGTH = 12;
 
     private final Cipher cipher;
-    private final SecretKeySpec key;
+    private final AesKey key;
 
     public GcmCipher(byte[] keyBytes) {
         try {
@@ -42,7 +42,7 @@ public final class GcmCipher {
         } catch (GeneralSecurityException e) {
             throw new SrtpException("AES/GCM is not available", e);
         }
-        this.key = new SecretKeySpec(keyBytes, "AES");
+        this.key = new AesKey(keyBytes);
     }
 
     /** Begins an encryption with the given initialization vector, whose first twelve bytes are used. */
@@ -114,5 +114,23 @@ public final class GcmCipher {
         } catch (GeneralSecurityException e) {
             throw new SrtpException("AES/GCM transformation failed", e);
         }
+    }
+
+    /**
+     * Wipes the key, and the cipher's expanded and retained copies of it by re-keying the cipher with zeros for an
+     * encryption, which replaces the key the JDK keeps to refuse a repeated nonce; the cipher cannot be used
+     * afterwards.
+     */
+    public void destroy() {
+        if (key.isDestroyed()) {
+            return;
+        }
+        try {
+            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(new byte[key.length()], "AES"),
+                    new GCMParameterSpec(TAG_LENGTH * 8, new byte[GCM_IV_LENGTH]));
+        } catch (GeneralSecurityException ignored) {
+            // the key is wiped below either way
+        }
+        key.destroy();
     }
 }
